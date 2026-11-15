@@ -1,0 +1,132 @@
+# GPU smoke config. Same pipeline as configs/midpoint.yaml, but both teachers
+# are Qwen3.5-0.8B and the student is Qwen3-0.6B. Run with SLLM_LIMIT=20.
+# Do not use these model choices for the real midpoint.
+
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  gpu_memory_utilization: 0.90
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+  t_mid: Qwen/Qwen3.5-4B-Base
+  student_old: Qwen/Qwen3-1.7B-Base
+  student_tiny: Qwen/Qwen3-0.6B-Base
+
+flop_params_billion:
+  wc: 1.88
+  se: 7.94
+  t_small: 0.75
+  t_mid: 4.21
+
+jobs:
+  base_t_small:
+    stage: sample
+    model: t_small
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  base_student_tiny:
+    stage: sample
+    model: student_tiny
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+
+  pilot_se:
+    stage: sample
+    model: t_small
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 10
+    seed: 1
+  pilot_wc:
+    stage: sample
+    model: t_small
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 42
+    seed: 2
+
+  contam_student_tiny:
+    stage: contamination
+    model: student_tiny
+    problems: data/math500.jsonl
+  contam_t_small:
+    stage: contamination
+    model: t_small
+    problems: data/math500.jsonl
+
+  sft_wc:
+    stage: build_sft
+    pool: pilot_wc
+  sft_se:
+    stage: build_sft
+    pool: pilot_se
+
+  train_poc_wc:
+    stage: train
+    model: student_tiny
+    data: sft_wc
+    seed: 0
+  train_poc_se:
+    stage: train
+    model: student_tiny
+    data: sft_se
+    seed: 0
+
+  eval_untuned:
+    stage: sample
+    model: student_tiny
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+  eval_poc_wc:
+    stage: sample
+    model: train_poc_wc/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+  eval_poc_se:
+    stage: sample
+    model: train_poc_se/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+
+train_defaults:
+  full_finetune: true
+  dtype: bfloat16
+  max_steps: 10
+  per_device_batch_size: 4
+  grad_accum: 4
+  lr: 1.0e-5
+  lr_scheduler: cosine
+  warmup_ratio: 0.03
+  max_seq_len: 1024
+  gradient_checkpointing: true
+  save_steps: 5
+  save_total_limit: 1

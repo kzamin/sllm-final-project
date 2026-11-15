@@ -1,0 +1,9 @@
+# CPU dependencies for tests and data prep.
+# vLLM, TRL, transformers, accelerate, and bitsandbytes are installed by
+# scripts/bootstrap.sh on the GPU machine, vLLM first, so torch is not upgraded.
+
+pyyaml>=6
+matplotlib>=3.8
+math-verify>=0.6
+datasets>=3
+pytest>=8

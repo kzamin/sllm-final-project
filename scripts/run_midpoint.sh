@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Run every midpoint stage in its own Python process. Safe to re-run.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+export SLLM_REMOTE="${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}"
+if [[ -d /content ]]; then
+  export SLLM_LOCAL="${SLLM_LOCAL:-/content/work}"
+else
+  export SLLM_LOCAL="${SLLM_LOCAL:-$HOME/work}"
+fi
+if [[ -z "${CODE_VERSION:-}" && -f "$ROOT/CODE_VERSION" ]]; then
+  CODE_VERSION="$(<"$ROOT/CODE_VERSION")"
+  export CODE_VERSION
+fi
+if [[ -f "$SLLM_LOCAL/binaries.env" ]]; then
+  # shellcheck disable=SC1091
+  source "$SLLM_LOCAL/binaries.env"
+fi
+
+CFG="${SLLM_CONFIG:-configs/midpoint.yaml}"
+SAMPLE_PY="${SLLM_PYTHON:-python}"
+TRAIN_PY="${SLLM_TRAIN_PYTHON:-$SAMPLE_PY}"
+mkdir -p "$SLLM_LOCAL/logs"
+
+upload_logs() {
+  while true; do
+    sleep 180
+    if [[ ! -d "$SLLM_LOCAL/logs" ]]; then
+      continue
+    fi
+    if [[ "$SLLM_REMOTE" == gs://* ]]; then
+      gcloud storage rsync -r "$SLLM_LOCAL/logs" "$SLLM_REMOTE/logs" || true
+    else
+      mkdir -p "$SLLM_REMOTE/logs"
+      rsync -a "$SLLM_LOCAL/logs/" "$SLLM_REMOTE/logs/" || true
+    fi
+  done
+}
+upload_logs &
+UPLOADER=$!
+trap 'kill "$UPLOADER" 2>/dev/null || true' EXIT
+
+while IFS=$'\t' read -r stage job; do
+  case "$stage" in
+    data)
+      "$SAMPLE_PY" -m sllm.data --config "$CFG"
+      ;;
+    sample)
+      if [[ -n "${SLLM_LIMIT:-}" ]]; then
+        "$SAMPLE_PY" -m sllm.sample --config "$CFG" --job "$job" --limit "$SLLM_LIMIT"
+      else
+        "$SAMPLE_PY" -m sllm.sample --config "$CFG" --job "$job"
+      fi
+      ;;
+    build_sft)
+      "$SAMPLE_PY" -m sllm.build_sft --config "$CFG" --job "$job"
+      ;;
+    train)
+      "$TRAIN_PY" -m sllm.train --config "$CFG" --job "$job"
+      ;;
+    report)
+      "$SAMPLE_PY" -m sllm.report --config "$CFG"
+      ;;
+    *)
+      echo "unknown stage: $stage" >&2
+      exit 1
+      ;;
+  esac
+done < <("$SAMPLE_PY" -m sllm.config --plan --config "$CFG")
