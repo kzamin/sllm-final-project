@@ -1,7 +1,7 @@
 """Log the finished midpoint results to W&B from reports/midpoint.md in the bucket.
 
     export WANDB_API_KEY=$(scripts/get_wandb_key.sh)   # or rely on .env / wandb login
-    python scripts/log_wandb.py [--project sllm-midpoint] [--entity ENTITY]
+    python scripts/log_wandb.py [--project sllm-final-project] [--entity ENTITY]
 """
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def pct(s: str) -> float | None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--project", default="sllm-midpoint")
+    ap.add_argument("--project", default="sllm-final-project")
     ap.add_argument("--entity", default=None)
     a = ap.parse_args()
     load_env()
