@@ -22,11 +22,17 @@ fi
 cd "$LOCAL/code"
 
 if [[ ! -d /content ]]; then
+  # A snap auto-refresh removes gcloud for a moment and fails an upload mid-run.
+  sudo snap refresh --hold google-cloud-cli || true
+  # Triton compiles kernels at training time and needs a C compiler.
+  if ! command -v gcc >/dev/null 2>&1 || [[ ! -f /usr/include/python3.12/Python.h ]]; then
+    sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential python3.12-dev
+  fi
   if ! command -v uv >/dev/null 2>&1; then
     curl -LsSf https://astral.sh/uv/install.sh | sh
     export PATH="$HOME/.local/bin:$PATH"
   fi
-  uv venv --python 3.12 "$LOCAL/venv"
+  uv venv --seed --python 3.12 "$LOCAL/venv"
   # shellcheck disable=SC1091
   source "$LOCAL/venv/bin/activate"
 fi
@@ -41,7 +47,7 @@ fi
 "${PIP[@]}" "vllm==0.33.0"
 
 set +e
-"${PIP[@]}" trl transformers accelerate datasets math-verify pyyaml matplotlib bitsandbytes
+"${PIP[@]}" "trl==1.18.0" transformers accelerate datasets math-verify pyyaml matplotlib bitsandbytes wandb
 PIP_STATUS=$?
 set -e
 
@@ -54,11 +60,11 @@ if [[ "$PIP_STATUS" -ne 0 ]] || ! python -c "import vllm, torch, trl, transforme
     curl -LsSf https://astral.sh/uv/install.sh | sh
     export PATH="$HOME/.local/bin:$PATH"
   fi
-  uv venv --python 3.12 "$LOCAL/venv-train"
+  uv venv --seed --python 3.12 "$LOCAL/venv-train"
   TORCH_VER="$(python -c 'import torch; print(torch.__version__)')"
   "$LOCAL/venv-train/bin/python" -m pip install "torch==${TORCH_VER}"
   "$LOCAL/venv-train/bin/python" -m pip install --upgrade-strategy only-if-needed \
-    trl transformers accelerate datasets math-verify pyyaml matplotlib bitsandbytes
+    "trl==1.18.0" transformers accelerate datasets math-verify pyyaml matplotlib bitsandbytes wandb
   TRAIN_PY="$LOCAL/venv-train/bin/python"
 fi
 
@@ -73,6 +79,8 @@ if [[ "$REMOTE" == gs://* ]]; then
 else
   cp "$LOCAL/env.txt" "$REMOTE/env.txt"
 fi
+# Flush to disk: a Spot preemption right after install truncated files to 0 bytes once.
+sync
 echo "bootstrap done"
 echo "sample python: $SAMPLE_PY"
 echo "train python: $TRAIN_PY"

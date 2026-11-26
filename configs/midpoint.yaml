@@ -155,7 +155,7 @@ jobs:
 train_defaults:
   full_finetune: true
   dtype: bfloat16
-  max_steps: 100
+  max_steps: 300
   per_device_batch_size: 4
   grad_accum: 4
   lr: 1.0e-5
@@ -163,5 +163,5 @@ train_defaults:
   warmup_ratio: 0.03
   max_seq_len: 1024
   gradient_checkpointing: true
-  save_steps: 50
+  save_steps: 100
   save_total_limit: 1

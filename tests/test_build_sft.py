@@ -45,3 +45,34 @@ def test_build_keeps_duplicate_correct_stop_rows(monkeypatch, tmp_path, capsys):
     assert storage.exists("runs/sft_wc/DONE")
     build(cfg, storage, "sft_wc")
     assert capsys.readouterr().out.strip().splitlines()[-1] == "already done"
+
+
+def test_build_pools_sample_idx_problem_limit_dedup(monkeypatch, tmp_path):
+    monkeypatch.setenv("SLLM_LOCAL", str(tmp_path / "local"))
+    monkeypatch.setenv("SLLM_REMOTE", str(tmp_path / "remote"))
+    cfg = load_config("configs/midpoint.yaml")
+    cfg["jobs"]["sft_multi"] = {
+        "stage": "build_sft",
+        "pools": ["pilot_wc", "pilot_se"],
+        "max_sample_idx": 3,
+        "problem_limit": 2,
+        "dedup": True,
+    }
+    storage = Storage(cfg["local"], cfg["remote"])
+    problems = [{"id": f"p{i}", "problem": f"q{i}", "answer": str(i)} for i in (1, 2, 3)]
+    storage.write_text_remote("data/pilot500.jsonl", dumps_jsonl(problems))
+
+    def row(pid, idx, text):
+        return {"id": pid, "sample_idx": idx, "text": text, "finish_reason": "stop", "correct": True}
+
+    first = [row("p1", 0, "a"), row("p1", 1, " a "), row("p1", 2, "b"), row("p1", 3, "c")]
+    second = [row("p2", 0, "a"), row("p3", 0, "z")]
+    for pool, rows in (("pilot_wc", first), ("pilot_se", second)):
+        storage.write_text_remote(f"runs/{pool}/shard_0000.jsonl", dumps_jsonl(rows))
+        storage.write_text_remote(f"runs/{pool}/DONE", "ok\n")
+    stats = build(cfg, storage, "sft_multi")
+    # p1: "a" kept once, "b" kept, idx 3 excluded. p2 kept. p3 is past problem_limit.
+    assert stats["n_examples"] == 3
+    assert stats["n_duplicates_removed"] == 1
+    assert stats["n_problems_covered"] == 2
+    assert stats["n_source_rows"] == 6

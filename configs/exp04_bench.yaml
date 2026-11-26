@@ -1,0 +1,125 @@
+# Throwaway speed benchmarks for experiment 4. Delete runs/bench_* afterwards.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  # 0.92 leaves KV cache after the 9B weights (16.7 GiB). 0.80 reported
+  # negative cache memory. Smaller models have room at this setting.
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+  t_mid: Qwen/Qwen3.5-4B-Base
+  student_old: Qwen/Qwen3-1.7B-Base
+  student_tiny: Qwen/Qwen3-0.6B-Base
+
+flop_params_billion:
+  wc: 1.88
+  se: 7.94
+  t_small: 0.75
+  t_mid: 4.21
+
+jobs:
+  pilot_se100:
+    stage: sample
+    model: se
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 10
+    seed: 1
+    limit: 100
+    max_num_seqs: 4
+    max_num_batched_tokens: 4096
+  pilot_wc100:
+    stage: sample
+    model: wc
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 42
+    seed: 2
+    limit: 100
+  bench_sft_wc:
+    stage: build_sft
+    pools: [pilot_wc100]
+    max_sample_idx: 29
+    problem_limit: 100
+    dedup: true
+  bench_train_ckpt_b4:
+    stage: train
+    model: t_small
+    data: bench_sft_wc
+    seed: 0
+    max_steps: 30
+    gradient_checkpointing: true
+    per_device_batch_size: 4
+    grad_accum: 4
+    save_steps: 1000
+    cleanup_checkpoints: true
+  bench_se_c16:
+    stage: sample
+    model: se
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 7
+    seed: 1
+    offset: 100
+    limit: 20
+    shard_size: 20
+    max_num_seqs: 16
+    max_num_batched_tokens: 4096
+  bench_se_c32:
+    stage: sample
+    model: se
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 7
+    seed: 1
+    offset: 100
+    limit: 20
+    shard_size: 20
+    max_num_seqs: 32
+    max_num_batched_tokens: 4096
+  bench_se_c64:
+    stage: sample
+    model: se
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 7
+    seed: 1
+    offset: 100
+    limit: 20
+    shard_size: 20
+    max_num_seqs: 64
+    max_num_batched_tokens: 4096
+
+train_defaults:
+  full_finetune: true
+  dtype: bfloat16
+  max_steps: 100
+  per_device_batch_size: 4
+  grad_accum: 4
+  lr: 1.0e-5
+  lr_scheduler: cosine
+  warmup_ratio: 0.03
+  max_seq_len: 1024
+  gradient_checkpointing: true
+  save_steps: 25
+  save_total_limit: 1

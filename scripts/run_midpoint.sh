@@ -19,28 +19,32 @@ if [[ -f "$SLLM_LOCAL/binaries.env" ]]; then
   source "$SLLM_LOCAL/binaries.env"
 fi
 
+# FlashInfer compiles its sampler with nvcc on first use, which fails on the VM
+# image (compiler and header versions differ). vLLM's torch sampler needs no build.
+export VLLM_USE_FLASHINFER_SAMPLER="${VLLM_USE_FLASHINFER_SAMPLER:-0}"
 CFG="${SLLM_CONFIG:-configs/midpoint.yaml}"
 SAMPLE_PY="${SLLM_PYTHON:-python}"
 TRAIN_PY="${SLLM_TRAIN_PYTHON:-$SAMPLE_PY}"
 mkdir -p "$SLLM_LOCAL/logs"
 
+sync_logs() {
+  [[ -d "$SLLM_LOCAL/logs" ]] || return 0
+  if [[ "$SLLM_REMOTE" == gs://* ]]; then
+    gcloud storage rsync -r "$SLLM_LOCAL/logs" "$SLLM_REMOTE/logs" || true
+  else
+    mkdir -p "$SLLM_REMOTE/logs"
+    rsync -a "$SLLM_LOCAL/logs/" "$SLLM_REMOTE/logs/" || true
+  fi
+}
 upload_logs() {
   while true; do
     sleep 180
-    if [[ ! -d "$SLLM_LOCAL/logs" ]]; then
-      continue
-    fi
-    if [[ "$SLLM_REMOTE" == gs://* ]]; then
-      gcloud storage rsync -r "$SLLM_LOCAL/logs" "$SLLM_REMOTE/logs" || true
-    else
-      mkdir -p "$SLLM_REMOTE/logs"
-      rsync -a "$SLLM_LOCAL/logs/" "$SLLM_REMOTE/logs/" || true
-    fi
+    sync_logs
   done
 }
 upload_logs &
 UPLOADER=$!
-trap 'kill "$UPLOADER" 2>/dev/null || true' EXIT
+trap 'kill "$UPLOADER" 2>/dev/null || true; sync_logs' EXIT
 
 while IFS=$'\t' read -r stage job; do
   case "$stage" in
@@ -61,6 +65,7 @@ while IFS=$'\t' read -r stage job; do
       "$TRAIN_PY" -m sllm.train --config "$CFG" --job "$job"
       ;;
     report)
+      if [[ -n "${SLLM_SKIP_REPORT:-}" ]]; then continue; fi
       "$SAMPLE_PY" -m sllm.report --config "$CFG"
       ;;
     *)

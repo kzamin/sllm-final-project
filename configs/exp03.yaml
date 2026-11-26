@@ -1,0 +1,218 @@
+# Experiment 3: 3 seeds x {WC,SE} and a 4-shot eval. Reuses all experiment 2 data and seed-0 models.
+# Tier 0 (stop strings, prefix caching, a 4096
+# context, text-only loading) is applied in sllm/sample.py. FP8 is not used.
+# remote/local accept SLLM_REMOTE and SLLM_LOCAL so the VM and a folder
+# fallback do not need an edit.
+
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  # 0.92 leaves KV cache after the 9B weights (16.7 GiB). 0.80 reported
+  # negative cache memory. Smaller models have room at this setting.
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+  t_mid: Qwen/Qwen3.5-4B-Base
+  student_old: Qwen/Qwen3-1.7B-Base
+  student_tiny: Qwen/Qwen3-0.6B-Base
+
+flop_params_billion:
+  wc: 1.88
+  se: 7.94
+  t_small: 0.75
+  t_mid: 4.21
+
+jobs:
+  # Reuses pilot_wc / pilot_se samples already in the bucket (teacher data does not depend on the student).
+  sft_wc_cap16:
+    stage: build_sft
+    pool: pilot_wc100
+    max_per_problem: 16
+  sft_se_cap16:
+    stage: build_sft
+    pool: pilot_se100
+    max_per_problem: 16
+  # First 100 pilot500 problems. Shard 0 (problems 1-50) was copied from pilot_se / pilot_wc;
+  # per-problem seeds depend only on job seed + problem id, so it is identical to a fresh run.
+  pilot_se100:
+    stage: sample
+    model: se
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 10
+    seed: 1
+    limit: 100
+    max_num_seqs: 4
+    max_num_batched_tokens: 4096
+  pilot_wc100:
+    stage: sample
+    model: wc
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 42
+    seed: 2
+    limit: 100
+
+  eval_s08_untuned:
+    stage: sample
+    model: t_small
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+  train_s08_wc:
+    stage: train
+    model: t_small
+    data: sft_wc_cap16
+    seed: 0
+  train_s08_se:
+    stage: train
+    model: t_small
+    data: sft_se_cap16
+    seed: 0
+  eval_s08_wc:
+    stage: sample
+    model: train_s08_wc/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+  eval_s08_se:
+    stage: sample
+    model: train_s08_se/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+
+  # Experiment 3: seeds 0-2, evaluated zero-shot and with the Minerva 4-shot prompt.
+  base_t_small:
+    stage: sample
+    model: t_small
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  eval_e3_wc_s0_fs:
+    stage: sample
+    model: train_s08_wc/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  train_e3_wc_s1:
+    stage: train
+    model: t_small
+    data: sft_wc_cap16
+    seed: 1
+  eval_e3_wc_s1_zs:
+    stage: sample
+    model: train_e3_wc_s1/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+  eval_e3_wc_s1_fs:
+    stage: sample
+    model: train_e3_wc_s1/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  train_e3_wc_s2:
+    stage: train
+    model: t_small
+    data: sft_wc_cap16
+    seed: 2
+  eval_e3_wc_s2_zs:
+    stage: sample
+    model: train_e3_wc_s2/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+  eval_e3_wc_s2_fs:
+    stage: sample
+    model: train_e3_wc_s2/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  eval_e3_se_s0_fs:
+    stage: sample
+    model: train_s08_se/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  train_e3_se_s1:
+    stage: train
+    model: t_small
+    data: sft_se_cap16
+    seed: 1
+  eval_e3_se_s1_zs:
+    stage: sample
+    model: train_e3_se_s1/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+  eval_e3_se_s1_fs:
+    stage: sample
+    model: train_e3_se_s1/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  train_e3_se_s2:
+    stage: train
+    model: t_small
+    data: sft_se_cap16
+    seed: 2
+  eval_e3_se_s2_zs:
+    stage: sample
+    model: train_e3_se_s2/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+  eval_e3_se_s2_fs:
+    stage: sample
+    model: train_e3_se_s2/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+
+train_defaults:
+  full_finetune: true
+  dtype: bfloat16
+  max_steps: 100
+  per_device_batch_size: 4
+  grad_accum: 4
+  lr: 1.0e-5
+  lr_scheduler: cosine
+  warmup_ratio: 0.03
+  max_seq_len: 1024
+  gradient_checkpointing: true
+  save_steps: 25
+  save_total_limit: 1

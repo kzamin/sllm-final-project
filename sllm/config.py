@@ -84,7 +84,7 @@ def get_job(cfg: dict, name: str) -> dict:
     if "stop" in merged:
         merged["stop"] = list(merged["stop"])
     merged["name"] = name
-    merged["shard_size"] = cfg.get("shard_size", 50)
+    merged["shard_size"] = job.get("shard_size", cfg.get("shard_size", 50))
     if "model" in merged:
         merged["model_path"] = resolve_model_path(cfg, merged["model"])
     return merged
@@ -109,6 +109,13 @@ def job_plan(cfg: dict) -> list[tuple[str, str]]:
     """Stages in run order. The job name is empty for data prep and the report."""
     jobs = cfg["jobs"]
     plan: list[tuple[str, str]] = [("data", "")]
+    if cfg.get("ordered"):
+        # File order, so early results arrive before the long sampling jobs.
+        for name, job in jobs.items():
+            stage = job["stage"]
+            plan.append(("sample" if stage == "contamination" else stage, name))
+        plan.append(("report", ""))
+        return plan
     added: set[str] = set()
     for name in jobs:
         if name.startswith("base_"):

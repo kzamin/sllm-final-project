@@ -39,7 +39,7 @@ STUDENT_ACC_MAX = 0.60
 GAP_MIN = 0.05
 SE_COVERAGE_MAX = 0.90
 CONTAM_MAX = 0.05
-PIPELINE_LABEL = "100 steps on 50 problems, one seed: pipeline check, not a result."
+PIPELINE_LABEL = "300 steps on 50 problems, one seed: pipeline check, not a result."
 
 
 def _pct(value: float) -> str:

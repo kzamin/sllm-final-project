@@ -7,6 +7,7 @@ REMOTE="${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}"
 
 if git rev-parse HEAD >/dev/null 2>&1; then
   CODE_VERSION="$(git rev-parse HEAD)"
+  [[ -n "$(git status --porcelain)" ]] && CODE_VERSION="$CODE_VERSION-dirty"
 else
   echo "warning: not a git repo; CODE_VERSION=uncommitted (git init is a manual step)" >&2
   CODE_VERSION="uncommitted"
@@ -15,18 +16,16 @@ printf '%s\n' "$CODE_VERSION" > CODE_VERSION
 echo "CODE_VERSION=$CODE_VERSION"
 
 if [[ "$REMOTE" == gs://* ]]; then
+  # --exclude takes one regex; a repeated flag keeps only the last one.
+  # Excluded objects already in the bucket are not deleted by this sync.
+  EXCLUDE='(^|.*/)\.env$|.*\.git/.*|.*__pycache__/.*|.*\.pytest_cache/.*|.*\.pyc$|.*\.venv/.*|(^|.*/)venv/.*|.*\.pdf$'
   gcloud storage rsync -r --delete-unmatched-destination-objects \
-    --exclude='.*\.git/.*' \
-    --exclude='.*__pycache__/.*' \
-    --exclude='.*\.pytest_cache/.*' \
-    --exclude='.*\.pyc$' \
-    --exclude='.*\.venv/.*' \
-    --exclude='.*/venv/.*' \
-    --exclude='.*\.pdf$' \
+    --exclude="$EXCLUDE" \
     . "$REMOTE/code"
 else
   mkdir -p "$REMOTE/code"
   rsync -a --delete \
+    --exclude '.env' \
     --exclude '.git/' \
     --exclude '__pycache__/' \
     --exclude '.pytest_cache/' \

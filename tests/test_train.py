@@ -8,7 +8,7 @@ import pytest
 
 from sllm.config import load_config
 from sllm.storage import Storage
-from sllm.train import next_oom_profile, publish_checkpoint, run_job
+from sllm.train import next_oom_profile, publish_checkpoint, run_job, steps_for_epochs
 
 
 def _storage(tmp_path: Path) -> Storage:
@@ -129,26 +129,62 @@ def test_latest_is_pulled_and_passed_to_train(monkeypatch, tmp_path):
         "checkpoints/checkpoint-5\n",
     )
     trainer = FakeTrainer()
+    seen = {}
 
-    run_job(cfg, storage, "train_poc_wc", lambda **kwargs: trainer)
+    def factory(**kwargs):
+        seen.update(kwargs)
+        return trainer
+
+    manifest = run_job(cfg, storage, "train_poc_wc", factory)
+    # The factory must load weights from the checkpoint, not the base model.
+    assert seen["resume_path"] == checkpoint
+    assert manifest["resume_weights_from_checkpoint"] is True
 
     _, kwargs = trainer.train_calls[0]
     assert kwargs["resume_from_checkpoint"] == str(checkpoint)
     assert checkpoint.is_dir()
 
 
-def test_oom_profiles():
-    job = {"per_device_batch_size": 4, "grad_accum": 4}
+def test_oom_profiles_never_change_optimizer():
+    job = {"per_device_batch_size": 4, "grad_accum": 4, "gradient_checkpointing": False}
     assert next_oom_profile(0, job) == {
         "per_device_batch_size": 4,
         "grad_accum": 4,
         "optim": "adamw_torch",
+        "gradient_checkpointing": False,
     }
-    assert next_oom_profile(1, job) == {
-        "per_device_batch_size": 2,
-        "grad_accum": 8,
-        "optim": "adamw_torch",
-    }
-    assert next_oom_profile(2, job)["optim"] == "adamw_bnb_8bit"
+    first = next_oom_profile(1, job)
+    assert first["gradient_checkpointing"] is True
+    assert (first["per_device_batch_size"], first["grad_accum"]) == (4, 4)
+    second = next_oom_profile(2, job)
+    assert (second["per_device_batch_size"], second["grad_accum"]) == (2, 8)
+    assert second["optim"] == "adamw_torch"
     with pytest.raises(RuntimeError, match="exhausted"):
         next_oom_profile(3, job)
+
+
+def test_steps_for_epochs():
+    assert steps_for_epochs(2, 690, 4, 4) == 87
+    assert steps_for_epochs(2, 1, 4, 4) == 1
+
+
+def test_epochs_sets_max_steps_and_cleanup(monkeypatch, tmp_path):
+    cfg, storage = _config_and_storage(monkeypatch, tmp_path)
+    cfg["jobs"]["train_poc_wc"].update(epochs=2, cleanup_checkpoints=True)
+    storage.write_text_remote(
+        "runs/sft_wc/train.jsonl",
+        "".join(json.dumps({"prompt": "p", "completion": " c"}) + "\n" for _ in range(40)),
+    )
+    seen = {}
+
+    def factory(**kwargs):
+        seen.update(kwargs["job"])
+        _checkpoint(storage, "train_poc_wc", 5, "x")
+        publish_checkpoint(storage, "train_poc_wc", 5, None)
+        return FakeTrainer()
+
+    manifest = run_job(cfg, storage, "train_poc_wc", factory)
+    assert seen["max_steps"] == 5
+    assert (manifest["rows"], manifest["max_steps"], manifest["epochs"]) == (40, 5, 2)
+    assert not storage.exists("runs/train_poc_wc/checkpoints")
+    assert storage.exists("runs/train_poc_wc/final")

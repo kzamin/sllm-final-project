@@ -223,10 +223,18 @@ def run_job(
     if job.get("stage") not in ("sample", "contamination"):
         raise ValueError(f"{job_name} is not a sampling job")
     problems = read_jsonl(storage.ensure_local(job["problems"]))
+    # offset selects a later slice so new jobs extend an existing pool without
+    # resampling it. Shard files are numbered from 0 within the job.
+    offset = int(job.get("offset", 0))
+    if offset < 0:
+        raise ValueError("offset must be non-negative")
+    problems = problems[offset:]
     if limit is not None:
         problems = problems[:limit]
 
     started_at = _utc_now()
+    wall_started = time.perf_counter()
+    load_seconds = 0.0
     shard_size = int(job["shard_size"])
     shard_count = (len(problems) + shard_size - 1) // shard_size if shard_size else 0
     missing_shards = [
@@ -242,6 +250,7 @@ def run_job(
     if missing_shards:
         if model_path.startswith("runs/"):
             model_path = str(storage.ensure_local(model_path))
+        load_started = time.perf_counter()
         if llm_factory is None:
             llm, llm_kwargs = _load_vllm(model_path, job)
         else:
@@ -255,6 +264,7 @@ def run_job(
             }
             llm = _call_llm_factory(llm_factory, model_path, desired_kwargs)
             llm_kwargs = getattr(llm, "llm_kwargs", desired_kwargs)
+        load_seconds = time.perf_counter() - load_started
 
     generate_fn = generate or (lambda model, prompts, params: model.generate(prompts, params))
     values = _sampling_values(job)
@@ -356,6 +366,8 @@ def run_job(
         metas.append(_read_existing_meta(storage, f"{stem}.meta.json"))
     finish_counts = Counter(str(row.get("finish_reason")) for row in all_rows)
     total_samples = len(all_rows)
+    generate_seconds = sum(float(meta["generate_seconds"]) for meta in metas)
+    output_token_total = sum(int(meta.get("output_tokens") or 0) for meta in metas)
     manifest = {
         "job": job_name,
         "config": _json_safe(job),
@@ -365,7 +377,25 @@ def run_job(
         "llm_kwargs": _json_safe(llm_kwargs),
         "started_at": started_at,
         "ended_at": _utc_now(),
-        "generate_seconds": sum(float(meta["generate_seconds"]) for meta in metas),
+        # wall_seconds and load_seconds cover this invocation only. A resumed job
+        # keeps generate_seconds for all shards.
+        "wall_seconds": time.perf_counter() - wall_started,
+        "load_seconds": load_seconds,
+        "generate_seconds": generate_seconds,
+        "n_samples": total_samples,
+        "output_tokens": output_token_total,
+        "answers_per_second": total_samples / generate_seconds if generate_seconds else None,
+        "output_tokens_per_second": (
+            output_token_total / generate_seconds if generate_seconds else None
+        ),
+        "speed_settings": {
+            "max_num_seqs": job.get("max_num_seqs"),
+            "max_num_batched_tokens": job.get("max_num_batched_tokens"),
+            "max_model_len": job.get("max_model_len"),
+            "dtype": "bfloat16",
+            "quantization": None,
+            "kv_cache_dtype": None,
+        },
         "finish_reason_counts": dict(sorted(finish_counts.items())),
         "length_rate": (
             finish_counts.get("length", 0) / total_samples if total_samples else 0.0

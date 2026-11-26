@@ -56,10 +56,27 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--project", default="sllm-final-project")
     ap.add_argument("--entity", default=None)
+    ap.add_argument("--only", choices=["contamination"], default=None,
+                    help="log just the contamination probes (avoids duplicating other runs)")
     a = ap.parse_args()
     load_env()
     md = subprocess.check_output(
         ["gcloud", "storage", "cat", f"{REMOTE}/reports/midpoint.md"], text=True)
+    if a.only == "contamination":
+        gate = re.search(r"Contamination match rate below 5%: (\w+) \((.*?)\)", md)
+        if not gate:
+            raise SystemExit("no contamination gate line in report")
+        for name, rate in re.findall(r"(contam_\w+) ([\d.]+)%", gate.group(2)):
+            run = wandb.init(project=a.project, entity=a.entity, name=name,
+                             group="contamination", job_type="probe",
+                             config={"gpu": "NVIDIA L4 x1", "dtype": "bfloat16", "engine": "vLLM 0.33.0",
+                                     "benchmark": "MATH-500", "gate": "match rate < 5%",
+                                     "model": {"contam_student_old": "Qwen3-1.7B-Base",
+                                               "contam_t_small": "Qwen3.5-0.8B-Base"}.get(name)})
+            run.summary.update({"match_rate": float(rate) / 100,
+                                "gate_pass": float(rate) < 5.0})
+            run.finish()
+        return
     T = tables(md)
     sat = T["1. Saturation table"]
     poc = T["5. Proof of concept"]

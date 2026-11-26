@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from sllm.data import collapse_ws, contamination_split, problem_seed
+from sllm.data import collapse_ws, contamination_split, dumps_jsonl, problem_seed
 from sllm.sample import run_job
 from sllm.storage import Storage
 
@@ -254,3 +254,28 @@ def test_contamination_params_matches_and_seeds(tmp_path):
         assert params.stop is None
         assert params.include_stop_str_in_output is False
         assert params.seed == problem_seed(23, row["id"])
+
+
+def test_offset_and_limit_select_a_later_slice(tmp_path):
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    cfg = _cfg(local, remote)
+    cfg["jobs"]["sample_job"].update(offset=1, limit=2)
+    storage = Storage(local, str(remote))
+    storage.write_text_remote("data/problems.jsonl", dumps_jsonl(_problems()))
+    seen = []
+
+    def generate(model, prompts, params):
+        seen.extend(prompts)
+        output = SimpleNamespace(text="x", token_ids=[1, 2], finish_reason="stop")
+        return [SimpleNamespace(outputs=[output] * p.n, prompt_token_ids=[1]) for p in params]
+
+    run_job(cfg, storage, "sample_job", llm_factory=lambda: object(), generate=generate)
+    ids = {
+        json.loads(line)["id"]
+        for line in storage.local_path("runs/sample_job/shard_0000.jsonl").read_text().splitlines()
+    }
+    assert ids == {"p1", "p2"}
+    manifest = json.loads(storage.local_path("runs/sample_job/manifest.json").read_text())
+    assert manifest["n_samples"] == 4
+    assert manifest["output_tokens"] == 8
+    assert "load_seconds" in manifest and "speed_settings" in manifest

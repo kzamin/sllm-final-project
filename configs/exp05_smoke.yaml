@@ -1,0 +1,62 @@
+# Throwaway GPU check of checkpoint resume. Delete runs/e5_smoke_resume afterwards.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  # 0.92 leaves KV cache after the 9B weights (16.7 GiB). 0.80 reported
+  # negative cache memory. Smaller models have room at this setting.
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+  t_mid: Qwen/Qwen3.5-4B-Base
+  student_old: Qwen/Qwen3-1.7B-Base
+  student_tiny: Qwen/Qwen3-0.6B-Base
+
+flop_params_billion:
+  wc: 1.88
+  se: 7.94
+  t_small: 0.75
+  t_mid: 4.21
+
+jobs:
+  e5_smoke_resume:
+    stage: train
+    model: t_small
+    data: e4_sft_wc_100
+    seed: 0
+    max_steps: 100
+    save_steps: 20
+    cleanup_checkpoints: false
+
+train_defaults:
+  full_finetune: true
+  dtype: bfloat16
+  cleanup_checkpoints: true
+  per_device_batch_size: 4
+  grad_accum: 4
+  lr: 1.0e-5
+  lr_scheduler: cosine
+  warmup_ratio: 0.03
+  max_seq_len: 1024
+  gradient_checkpointing: true
+  save_steps: 50
+  save_total_limit: 1

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import importlib.metadata
+import importlib.util
 import inspect
 import json
 import math
 import os
+import shutil
 import sys
 import time
 from datetime import datetime, timezone
@@ -46,12 +48,22 @@ def next_oom_profile(attempt: int, job: dict) -> dict:
         "per_device_batch_size": job["per_device_batch_size"],
         "grad_accum": job["grad_accum"],
         "optim": job.get("optim", "adamw_torch"),
+        "gradient_checkpointing": job.get("gradient_checkpointing", True),
     }
+    # Fallbacks trade speed for memory only. The optimizer is never changed,
+    # because that would change training.
     if attempt >= 1:
-        profile.update(per_device_batch_size=2, grad_accum=8)
+        profile["gradient_checkpointing"] = True
     if attempt >= 2:
-        profile["optim"] = "adamw_bnb_8bit"
+        batch = int(job["per_device_batch_size"])
+        accum = int(job["grad_accum"])
+        profile.update(per_device_batch_size=max(1, batch // 2), grad_accum=accum * (batch // max(1, batch // 2)))
     return profile
+
+
+def steps_for_epochs(epochs: float, rows: int, batch: int, accum: int) -> int:
+    """Optimizer steps needed to pass over ``rows`` examples ``epochs`` times."""
+    return max(1, math.ceil(epochs * rows / (batch * accum)))
 
 
 def _version(name: str) -> str:
@@ -82,6 +94,7 @@ def _default_trainer_factory(
     storage: Storage,
     job_name: str,
     previous_rel: str | None,
+    resume_path: Path | None = None,
 ):
     # Heavy training dependencies stay out of module import so CPU tests do not
     # need torch, datasets, transformers, or TRL installed.
@@ -96,9 +109,13 @@ def _default_trainer_factory(
         raise ValueError("train.py requires dtype=bfloat16; weight quantization is not supported")
 
     tokenizer = AutoTokenizer.from_pretrained(job["model_path"])
-    model = AutoModelForCausalLM.from_pretrained(job["model_path"], dtype=torch.bfloat16)
-    if job.get("gradient_checkpointing"):
-        model.config.use_cache = False
+    # Qwen3.5 checkpoints are saved with "model.language_model." key names that
+    # Trainer's resume loader does not map back, so it silently loads no weights.
+    # from_pretrained maps them, so load the checkpoint weights here. Trainer
+    # then restores the optimizer, scheduler and step.
+    weights = str(resume_path) if resume_path is not None else job["model_path"]
+    model = AutoModelForCausalLM.from_pretrained(weights, dtype=torch.bfloat16)
+    model.config.use_cache = False
 
     dataset = load_dataset("json", data_files=str(train_path), split="train")
     if not {"prompt", "completion"}.issubset(dataset.column_names):
@@ -138,7 +155,8 @@ def _default_trainer_factory(
         gradient_checkpointing=bool(job["gradient_checkpointing"]),
         save_steps=int(job["save_steps"]),
         save_total_limit=int(job["save_total_limit"]),
-        report_to="none",
+        report_to="wandb" if os.environ.get("WANDB_API_KEY") and importlib.util.find_spec("wandb") else "none",
+        run_name=job_name,
         logging_steps=10,
         seed=int(job.get("seed", 0)),
         data_seed=int(job.get("seed", 0)),
@@ -156,6 +174,32 @@ def _default_trainer_factory(
         processing_class=tokenizer,
         callbacks=[PublishCheckpointCallback()],
     )
+
+
+def _reset_peak_memory() -> None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+    except ImportError:
+        pass
+
+
+def _peak_memory_bytes() -> int | None:
+    try:
+        import torch
+
+        return int(torch.cuda.max_memory_allocated()) if torch.cuda.is_available() else None
+    except ImportError:
+        return None
+
+
+def _dataset_tokens(trainer) -> int | None:
+    dataset = getattr(trainer, "train_dataset", None)
+    if dataset is None or "input_ids" not in getattr(dataset, "column_names", []):
+        return None
+    return sum(len(ids) for ids in dataset["input_ids"])
 
 
 def _read_latest(storage: Storage, job_name: str) -> tuple[str | None, Path | None]:
@@ -194,12 +238,20 @@ def run_job(
     train_text = storage.local_path(data_rel).read_text(encoding="utf-8")
     if not train_text.strip():
         raise RuntimeError(f"{data_rel} has no training rows")
+    rows = sum(1 for line in train_text.splitlines() if line.strip())
+    if job.get("epochs") is not None:
+        job["max_steps"] = steps_for_epochs(
+            float(job["epochs"]), rows, int(job["per_device_batch_size"]), int(job["grad_accum"])
+        )
     previous_rel, resume_path = _read_latest(storage, job_name)
+    resumed_from_step = int(resume_path.name.rsplit("-", 1)[1]) if resume_path else 0
     output_dir = storage.local_path(f"runs/{job_name}/checkpoints")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     started_at = _utc_now()
     factory = trainer_factory or _default_trainer_factory
+    wall_started = time.perf_counter()
+    _reset_peak_memory()
     trainer = factory(
         job=job,
         train_path=storage.local_path(data_rel),
@@ -207,13 +259,16 @@ def run_job(
         storage=storage,
         job_name=job_name,
         previous_rel=previous_rel,
+        resume_path=resume_path,
     )
+    load_seconds = time.perf_counter() - wall_started
     training_started = time.perf_counter()
     if resume_path is None:
         result = trainer.train()
     else:
         result = trainer.train(resume_from_checkpoint=str(resume_path))
     training_seconds = time.perf_counter() - training_started
+    peak_memory = _peak_memory_bytes()
 
     final_rel = f"runs/{job_name}/final"
     final_path = storage.local_path(final_rel)
@@ -226,6 +281,14 @@ def run_job(
 
     metrics = getattr(result, "metrics", {}) or {}
     state = getattr(trainer, "state", None)
+    steps = int(getattr(state, "global_step", 0))
+    session_steps = max(0, steps - resumed_from_step)
+    token_count = _dataset_tokens(trainer)
+    trained_tokens = None
+    if token_count is not None and rows:
+        # Estimate: mean tokens per row times examples drawn in this session.
+        drawn = session_steps * int(job["per_device_batch_size"]) * int(job["grad_accum"])
+        trained_tokens = int(token_count / rows * drawn)
     manifest = {
         "job": job_name,
         "config": job,
@@ -239,7 +302,23 @@ def run_job(
         "started_at": started_at,
         "ended_at": _utc_now(),
         "training_seconds": training_seconds,
-        "steps": int(getattr(state, "global_step", 0)),
+        "steps": steps,
+        "max_steps": int(job["max_steps"]),
+        "epochs": job.get("epochs"),
+        "rows": rows,
+        # Timings cover this invocation; resumed_from_step is 0 for a fresh run.
+        "resumed_from_step": resumed_from_step,
+        # Marks runs made after the resume fix; earlier resumed runs lost their weights.
+        "resume_weights_from_checkpoint": resume_path is not None,
+        "load_seconds": load_seconds,
+        "wall_seconds": time.perf_counter() - wall_started,
+        "seconds_per_step": training_seconds / session_steps if session_steps else None,
+        "trained_tokens_estimate": trained_tokens,
+        "tokens_per_second": (
+            trained_tokens / training_seconds if trained_tokens and training_seconds else None
+        ),
+        "peak_gpu_memory_bytes": peak_memory,
+        "gradient_checkpointing": job.get("gradient_checkpointing"),
         "final_loss": metrics.get("train_loss"),
         "per_device_batch_size": job["per_device_batch_size"],
         "grad_accum": job["grad_accum"],
@@ -251,6 +330,10 @@ def run_job(
         json.dumps(manifest, indent=2, default=str) + "\n",
     )
     storage.write_text_remote(done_rel, "ok\n")
+    if job.get("cleanup_checkpoints"):
+        # The final model is uploaded, so the resume state is no longer needed.
+        storage.delete(f"runs/{job_name}/checkpoints")
+        shutil.rmtree(output_dir, ignore_errors=True)
     return manifest
 
 
@@ -270,7 +353,7 @@ def _reexec_after_oom(current_attempt: int, job: dict) -> None:
     next_oom_profile(next_attempt, job)  # raises once the two fallbacks are exhausted
     env = os.environ.copy()
     env["SLLM_OOM_ATTEMPT"] = str(next_attempt)
-    os.execvpe(sys.executable, [sys.executable, *sys.argv], env)
+    os.execvpe(sys.executable, [sys.executable, "-m", "sllm.train", *sys.argv[1:]], env)
 
 
 def main(argv: list[str] | None = None) -> int:

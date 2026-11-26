@@ -1,0 +1,282 @@
+# Experiment 5: WC vs SE vs untuned at 500 problems (primary); 250 and 100 if GPU time remains.
+# Fixed 1000 training steps for every run, one seed, duplicate solutions kept.
+# Samples from experiment 4 pools; all models are new.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  # 0.92 leaves KV cache after the 9B weights (16.7 GiB). 0.80 reported
+  # negative cache memory. Smaller models have room at this setting.
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+  t_mid: Qwen/Qwen3.5-4B-Base
+  student_old: Qwen/Qwen3-1.7B-Base
+  student_tiny: Qwen/Qwen3-0.6B-Base
+
+flop_params_billion:
+  wc: 1.88
+  se: 7.94
+  t_small: 0.75
+  t_mid: 4.21
+
+jobs:
+  # Existing pools, copied from exp04.yaml so build_sft can read their problem files.
+  # All are DONE in the bucket, so the sample stage skips them. Never resampled.
+  pilot_wc100:
+    stage: sample
+    model: wc
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 42
+    seed: 2
+    limit: 100
+  pilot_se100:
+    stage: sample
+    model: se
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 10
+    seed: 1
+    limit: 100
+    max_num_seqs: 4
+    max_num_batched_tokens: 4096
+  e4_wc_p101_250:
+    stage: sample
+    model: wc
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 29
+    seed: 2
+    offset: 100
+    limit: 150
+  e4_se_p101_250:
+    stage: sample
+    model: se
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 7
+    seed: 1
+    offset: 100
+    limit: 150
+    shard_size: 50
+    max_num_seqs: 32
+    max_num_batched_tokens: 4096
+  e4_wc_p251_500:
+    stage: sample
+    model: wc
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 29
+    seed: 2
+    offset: 250
+    limit: 250
+  e4_se_p251_500:
+    stage: sample
+    model: se
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 7
+    seed: 1
+    offset: 250
+    limit: 250
+    shard_size: 50
+    max_num_seqs: 32
+    max_num_batched_tokens: 4096
+
+  # Training sets: same samples as experiment 4, duplicates kept. No new sampling.
+  e5_sft_wc_500:
+    stage: build_sft
+    pools: [pilot_wc100, e4_wc_p101_250, e4_wc_p251_500]
+    max_sample_idx: 29
+    problem_limit: 500
+    dedup: false
+  e5_sft_se_500:
+    stage: build_sft
+    pools: [pilot_se100, e4_se_p101_250, e4_se_p251_500]
+    max_sample_idx: 7
+    problem_limit: 500
+    dedup: false
+  e5_sft_wc_250:
+    stage: build_sft
+    pools: [pilot_wc100, e4_wc_p101_250]
+    max_sample_idx: 29
+    problem_limit: 250
+    dedup: false
+  e5_sft_se_250:
+    stage: build_sft
+    pools: [pilot_se100, e4_se_p101_250]
+    max_sample_idx: 7
+    problem_limit: 250
+    dedup: false
+  e5_sft_wc_100:
+    stage: build_sft
+    pools: [pilot_wc100]
+    max_sample_idx: 29
+    problem_limit: 100
+    dedup: false
+  e5_sft_se_100:
+    stage: build_sft
+    pools: [pilot_se100]
+    max_sample_idx: 7
+    problem_limit: 100
+    dedup: false
+
+  # 500 problems.
+  e5_train_wc_500_s0:
+    stage: train
+    model: t_small
+    data: e5_sft_wc_500
+    seed: 0
+    max_steps: 1000
+  e5_eval_wc_500_s0_fs:
+    stage: sample
+    model: e5_train_wc_500_s0/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  e5_eval_wc_500_s0_zs:
+    stage: sample
+    model: e5_train_wc_500_s0/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+  e5_train_se_500_s0:
+    stage: train
+    model: t_small
+    data: e5_sft_se_500
+    seed: 0
+    max_steps: 1000
+  e5_eval_se_500_s0_fs:
+    stage: sample
+    model: e5_train_se_500_s0/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  e5_eval_se_500_s0_zs:
+    stage: sample
+    model: e5_train_se_500_s0/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+
+  # 250 problems.
+  e5_train_wc_250_s0:
+    stage: train
+    model: t_small
+    data: e5_sft_wc_250
+    seed: 0
+    max_steps: 1000
+  e5_eval_wc_250_s0_fs:
+    stage: sample
+    model: e5_train_wc_250_s0/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  e5_eval_wc_250_s0_zs:
+    stage: sample
+    model: e5_train_wc_250_s0/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+  e5_train_se_250_s0:
+    stage: train
+    model: t_small
+    data: e5_sft_se_250
+    seed: 0
+    max_steps: 1000
+  e5_eval_se_250_s0_fs:
+    stage: sample
+    model: e5_train_se_250_s0/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  e5_eval_se_250_s0_zs:
+    stage: sample
+    model: e5_train_se_250_s0/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+
+  # 100 problems.
+  e5_train_wc_100_s0:
+    stage: train
+    model: t_small
+    data: e5_sft_wc_100
+    seed: 0
+    max_steps: 1000
+  e5_eval_wc_100_s0_fs:
+    stage: sample
+    model: e5_train_wc_100_s0/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  e5_eval_wc_100_s0_zs:
+    stage: sample
+    model: e5_train_wc_100_s0/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+  e5_train_se_100_s0:
+    stage: train
+    model: t_small
+    data: e5_sft_se_100
+    seed: 0
+    max_steps: 1000
+  e5_eval_se_100_s0_fs:
+    stage: sample
+    model: e5_train_se_100_s0/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  e5_eval_se_100_s0_zs:
+    stage: sample
+    model: e5_train_se_100_s0/final
+    problems: data/math500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+
+train_defaults:
+  full_finetune: true
+  dtype: bfloat16
+  cleanup_checkpoints: true
+  per_device_batch_size: 4
+  grad_accum: 4
+  lr: 1.0e-5
+  lr_scheduler: cosine
+  warmup_ratio: 0.03
+  max_seq_len: 1024
+  gradient_checkpointing: true
+  save_steps: 50
+  save_total_limit: 1

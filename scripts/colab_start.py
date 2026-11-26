@@ -29,6 +29,7 @@ def main() -> None:
     )
     if key.returncode == 0:
         env["WANDB_API_KEY"] = key.stdout.strip()
+        env.setdefault("WANDB_PROJECT", "sllm-final-project")
     if REMOTE.startswith("gs://"):
         subprocess.check_call(
             ["gcloud", "storage", "rsync", "-r", f"{REMOTE}/code", str(code)],

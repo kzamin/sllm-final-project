@@ -108,3 +108,21 @@ def test_smoke_uses_small_models_and_short_training():
     dumped = json.dumps(get_job(cfg, "base_t_small"))
     assert "quantization" not in dumped
     assert "fp8" not in dumped.lower()
+
+
+def test_ordered_plan_follows_file_order():
+    cfg = {
+        "ordered": True,
+        "jobs": {
+            "e_train": {"stage": "train"},
+            "e_eval": {"stage": "sample"},
+            "e_more": {"stage": "build_sft"},
+        },
+    }
+    assert job_plan(cfg) == [
+        ("data", ""),
+        ("train", "e_train"),
+        ("sample", "e_eval"),
+        ("build_sft", "e_more"),
+        ("report", ""),
+    ]

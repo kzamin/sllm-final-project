@@ -33,37 +33,68 @@ def build(cfg: dict, storage: Storage, job_name: str) -> dict:
         print("already done")
         return json.loads(storage.ensure_local(f"runs/{job_name}/stats.json").read_text(encoding="utf-8"))
 
-    pool = job["pool"]
-    pool_done = f"runs/{pool}/DONE"
-    if not storage.exists(pool_done):
-        raise RuntimeError(f"{pool} is not finished; {pool_done} is missing")
-    pool_job = get_job(cfg, pool)
-    problems_rel = pool_job["problems"]
-    problems = read_jsonl(storage.ensure_local(problems_rel))
-    by_id = {row["id"]: row["problem"] for row in problems}
+    pools = list(job.get("pools") or [job["pool"]])
+    for pool in pools:
+        if not storage.exists(f"runs/{pool}/DONE"):
+            raise RuntimeError(f"{pool} is not finished; runs/{pool}/DONE is missing")
     template = zeroshot_template(cfg)
 
-    names = [name for name in storage.list(f"runs/{pool}") if name.startswith("shard_") and name.endswith(".jsonl")]
+    cap = job.get("max_per_problem")
+    max_sample_idx = job.get("max_sample_idx")
+    problem_limit = job.get("problem_limit")
+    dedup = bool(job.get("dedup", False))
+    per_problem: dict[str, int] = {}
+    seen: set[tuple[str, str]] = set()
+    duplicates = 0
+
     examples = []
     source = 0
     covered: set[str] = set()
-    for name in sorted(names):
-        rel = f"runs/{pool}/{name}"
-        for row in read_jsonl(storage.ensure_local(rel)):
-            source += 1
-            if not keep_row(row):
-                continue
-            problem = by_id.get(row["id"])
-            if problem is None:
-                logger.warning("sample %s is not in %s", row.get("id"), problems_rel)
-                continue
-            covered.add(row["id"])
-            examples.append(sft_example(problem, row.get("text") or "", template))
+    for pool in pools:
+        problems_rel = get_job(cfg, pool)["problems"]
+        problems = read_jsonl(storage.ensure_local(problems_rel))
+        if problem_limit is not None:
+            problems = problems[: int(problem_limit)]
+        by_id = {row["id"]: row["problem"] for row in problems}
+        names = [
+            name
+            for name in storage.list(f"runs/{pool}")
+            if name.startswith("shard_") and name.endswith(".jsonl")
+        ]
+        for name in sorted(names):
+            rel = f"runs/{pool}/{name}"
+            for row in read_jsonl(storage.ensure_local(rel)):
+                source += 1
+                if max_sample_idx is not None and row["sample_idx"] >= max_sample_idx:
+                    continue
+                if not keep_row(row):
+                    continue
+                problem = by_id.get(row["id"])
+                if problem is None:
+                    if problem_limit is None:
+                        logger.warning("sample %s is not in %s", row.get("id"), problems_rel)
+                    continue
+                if dedup:
+                    key = (row["id"], (row.get("text") or "").strip())
+                    if key in seen:
+                        duplicates += 1
+                        continue
+                    seen.add(key)
+                if cap is not None and per_problem.get(row["id"], 0) >= cap:
+                    continue
+                per_problem[row["id"]] = per_problem.get(row["id"], 0) + 1
+                covered.add(row["id"])
+                examples.append(sft_example(problem, row.get("text") or "", template))
 
     stats = {
-        "pool": pool,
+        "pools": pools,
+        "max_sample_idx": max_sample_idx,
+        "problem_limit": problem_limit,
+        "dedup": dedup,
+        "max_per_problem": cap,
         "n_examples": len(examples),
         "n_problems_covered": len(covered),
+        "n_duplicates_removed": duplicates,
         "n_source_rows": source,
     }
 
