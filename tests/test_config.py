@@ -110,6 +110,10 @@ def test_smoke_uses_small_models_and_short_training():
     assert "fp8" not in dumped.lower()
 
 
+def test_two_shot_prompt_kind():
+    assert prompt_kind({"stage": "sample", "prompt": "fewshot_math2"}) == "fewshot_math2"
+
+
 def test_ordered_plan_follows_file_order():
     cfg = {
         "ordered": True,

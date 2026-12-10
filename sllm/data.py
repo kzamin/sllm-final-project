@@ -70,8 +70,9 @@ def format_exemplar(sample: dict) -> str:
     return expected
 
 
-def build_fewshot_prompt(problem: str) -> str:
-    blocks = [format_exemplar(sample) for sample in fewshot_samples()]
+def build_fewshot_prompt(problem: str, shots: int | None = None) -> str:
+    """Prompt with the first ``shots`` Minerva exemplars (all four by default)."""
+    blocks = [format_exemplar(sample) for sample in fewshot_samples()[:shots]]
     return "\n\n".join(blocks) + f"\n\nProblem:\n{problem}\n\nSolution:"
 
 
@@ -100,6 +101,8 @@ def contamination_match(problem: str, continuation: str) -> bool:
 def build_prompt(problem: str, kind: str, template: str | None = None) -> str:
     if kind == "fewshot_math":
         return build_fewshot_prompt(problem)
+    if kind == "fewshot_math2":
+        return build_fewshot_prompt(problem, shots=2)
     if kind == "zeroshot":
         if template is None:
             raise ValueError("zeroshot prompt needs a template")
@@ -148,19 +151,46 @@ def row_from_doc(doc: dict) -> dict:
     }
 
 
+def eligible_order(train_rows: list[dict], excluded_problems: set[str], seed: int = 0) -> list[dict]:
+    """The fixed shuffled order that every train split is cut from."""
+    eligible = [row for row in train_rows if row["problem"].strip() not in excluded_problems]
+    eligible.sort(key=lambda row: row["id"])
+    rng = random.Random(seed)
+    rng.shuffle(eligible)
+    return eligible
+
+
 def choose_splits(
     train_rows: list[dict],
     excluded_problems: set[str],
     n: int = 500,
     seed: int = 0,
 ) -> tuple[list[dict], list[dict]]:
-    eligible = [row for row in train_rows if row["problem"].strip() not in excluded_problems]
-    eligible.sort(key=lambda row: row["id"])
-    rng = random.Random(seed)
-    rng.shuffle(eligible)
+    eligible = eligible_order(train_rows, excluded_problems, seed)
     if len(eligible) < 2 * n:
         raise RuntimeError(f"need {2 * n} train problems after exclusions, found {len(eligible)}")
     return eligible[:n], eligible[n : 2 * n]
+
+
+def extend_pilot(order: list[dict], pilot: list[dict], start: int = 500, size: int = 1000) -> list[dict]:
+    """A larger pilot file whose first rows are exactly ``pilot``."""
+    larger = order[start : start + size]
+    if len(larger) != size:
+        raise RuntimeError(f"need {start + size} eligible train problems, found {len(order)}")
+    if [row["id"] for row in larger[: len(pilot)]] != [row["id"] for row in pilot]:
+        raise RuntimeError(f"pilot{size} does not start with pilot{len(pilot)}")
+    if len({row["id"] for row in larger}) != size:
+        raise RuntimeError(f"pilot{size} ids are not unique")
+    return larger
+
+
+def check_unchanged(storage: Storage, rel: str, rows: list[dict]) -> None:
+    """Refuse to replace a stored problem file that cached samples point into."""
+    if not storage.exists(rel):
+        return
+    storage.pull(rel)
+    if [row["id"] for row in read_jsonl(storage.local_path(rel))] != [row["id"] for row in rows]:
+        raise RuntimeError(f"{rel} would change; cached sample pools depend on it")
 
 
 def _load_split(name: str, config: str | None, split: str):
@@ -236,22 +266,35 @@ def prepare(cfg: dict) -> None:
     if [row["id"] for row in again_pilot] != [row["id"] for row in pilot]:
         raise RuntimeError("pilot500 is not deterministic")
 
+    pilot1000 = extend_pilot(eligible_order(train, excluded, seed=0), pilot)
+    _require_answers("pilot1000", pilot1000)
+    pilot1000_ids = {row["id"] for row in pilot1000}
+    if pilot1000_ids & val_ids or pilot1000_ids & exemplar_ids:
+        raise RuntimeError("pilot1000 overlaps val500 or the few-shot exemplars")
+    check_unchanged(storage, "data/pilot500.jsonl", pilot)
+    check_unchanged(storage, "data/pilot1000.jsonl", pilot1000)
+
     _write_rows(storage, "data/math500.jsonl", math500)
     _write_rows(storage, "data/val500.jsonl", val)
     _write_rows(storage, "data/pilot500.jsonl", pilot)
+    _write_rows(storage, "data/pilot1000.jsonl", pilot1000)
     splits = {
         "seed": 0,
         "excluded_exemplar_ids": sorted(exemplar_ids),
         "dropped_missing_answer": dropped,
         "val500": [row["id"] for row in val],
         "pilot500": [row["id"] for row in pilot],
+        "pilot1000": [row["id"] for row in pilot1000],
     }
     storage.write_text_remote("data/splits.json", json.dumps(splits, indent=2) + "\n")
-    logger.info("wrote math500=%d val500=%d pilot500=%d", len(math500), len(val), len(pilot))
+    logger.info(
+        "wrote math500=%d val500=%d pilot500=%d pilot1000=%d",
+        len(math500), len(val), len(pilot), len(pilot1000),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build MATH-500, pilot500, and val500")
+    parser = argparse.ArgumentParser(description="Build MATH-500, pilot500, pilot1000, and val500")
     parser.add_argument("--config", required=True)
     args = parser.parse_args(argv)
     cfg = load_config(args.config)

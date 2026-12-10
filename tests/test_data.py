@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import pytest
+
+from sllm.storage import Storage
 from sllm.data import (
     build_fewshot_prompt,
     build_zeroshot_prompt,
     choose_splits,
     contamination_match,
     contamination_split,
+    build_prompt,
+    check_unchanged,
+    dumps_jsonl,
+    eligible_order,
+    extend_pilot,
     fewshot_samples,
     format_exemplar,
     gold_answer,
@@ -30,6 +38,44 @@ def test_fewshot_prompt_ends_with_the_query():
     assert prompt.endswith("\n\nProblem:\nWhat is 1+1?\n\nSolution:")
     assert prompt.count("Final Answer: The final answer is") == 4
     assert r"\boxed{[2,5)}" in prompt
+
+
+def test_two_shot_prompt_uses_the_first_two_exemplars():
+    samples = fewshot_samples()
+    prompt = build_prompt("What is 1+1?", "fewshot_math2")
+    assert prompt == "\n\n".join(format_exemplar(s) for s in samples[:2]) + (
+        "\n\nProblem:\nWhat is 1+1?\n\nSolution:"
+    )
+    assert prompt.count("Final Answer: The final answer is") == 2
+    assert samples[2]["problem"] not in prompt
+    # The four-shot prompt is unchanged and ends the same way.
+    four = build_prompt("What is 1+1?", "fewshot_math")
+    assert four.count("Final Answer: The final answer is") == 4
+    assert four.startswith(format_exemplar(samples[0]))
+
+
+def test_larger_pilot_starts_with_the_old_one():
+    rows = [{"id": f"{i:04d}", "problem": f"problem {i}", "answer": "1"} for i in range(60)]
+    val, pilot = choose_splits(rows, set(), n=10, seed=0)
+    order = eligible_order(rows, set(), seed=0)
+    larger = extend_pilot(order, pilot, start=10, size=20)
+    assert larger[:10] == pilot
+    assert len(larger) == 20
+    assert {r["id"] for r in larger}.isdisjoint({r["id"] for r in val})
+    with pytest.raises(RuntimeError, match="does not start with"):
+        extend_pilot(order, list(reversed(pilot)), start=10, size=20)
+    with pytest.raises(RuntimeError, match="eligible"):
+        extend_pilot(order, pilot, start=10, size=100)
+
+
+def test_stored_problem_file_cannot_change(tmp_path):
+    storage = Storage(tmp_path / "local", str(tmp_path / "remote"))
+    rows = [{"id": "a"}, {"id": "b"}]
+    check_unchanged(storage, "data/pilot500.jsonl", rows)  # nothing stored yet
+    storage.write_text_remote("data/pilot500.jsonl", dumps_jsonl(rows))
+    check_unchanged(storage, "data/pilot500.jsonl", rows)
+    with pytest.raises(RuntimeError, match="would change"):
+        check_unchanged(storage, "data/pilot500.jsonl", rows[::-1])
 
 
 def test_zeroshot_template():
