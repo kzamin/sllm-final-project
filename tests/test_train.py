@@ -8,7 +8,7 @@ import pytest
 
 from sllm.config import load_config
 from sllm.storage import Storage
-from sllm.train import next_oom_profile, publish_checkpoint, run_job, steps_for_epochs
+from sllm.train import next_oom_profile, publish_checkpoint, publish_snapshot, run_job, steps_for_epochs
 
 
 def _storage(tmp_path: Path) -> Storage:
@@ -188,3 +188,28 @@ def test_epochs_sets_max_steps_and_cleanup(monkeypatch, tmp_path):
     assert (manifest["rows"], manifest["max_steps"], manifest["epochs"]) == (40, 5, 2)
     assert not storage.exists("runs/train_poc_wc/checkpoints")
     assert storage.exists("runs/train_poc_wc/final")
+
+
+def test_snapshots_are_kept_pushed_and_removed_locally(monkeypatch, tmp_path):
+    cfg, storage = _config_and_storage(monkeypatch, tmp_path)
+    cfg["jobs"]["train_poc_wc"].update(cleanup_checkpoints=True, snapshot_steps=[2, 4])
+    storage.write_text_remote(
+        "runs/sft_wc/train.jsonl",
+        "".join(json.dumps({"prompt": "p", "completion": " c"}) + "\n" for _ in range(8)),
+    )
+
+    def factory(**kwargs):
+        for step in kwargs["job"]["snapshot_steps"]:
+            publish_snapshot(storage, "train_poc_wc", step,
+                             lambda path, step=step: (Path(path) / "model.txt").write_text(f"w{step}"))
+        _checkpoint(storage, "train_poc_wc", 5, "x")
+        publish_checkpoint(storage, "train_poc_wc", 5, None)
+        return FakeTrainer()
+
+    manifest = run_job(cfg, storage, "train_poc_wc", factory)
+    assert manifest["snapshot_steps"] == [2, 4]
+    # both snapshots survive checkpoint cleanup, and the local copies are gone
+    assert storage.remote_path("runs/train_poc_wc/snap/step-2/model.txt").read_text() == "w2"
+    assert storage.remote_path("runs/train_poc_wc/snap/step-4/model.txt").read_text() == "w4"
+    assert not storage.local_path("runs/train_poc_wc/snap/step-2").exists()
+    assert not storage.exists("runs/train_poc_wc/checkpoints")

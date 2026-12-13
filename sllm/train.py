@@ -40,6 +40,21 @@ def publish_checkpoint(
     return checkpoint_rel
 
 
+def publish_snapshot(storage: Storage, job_name: str, step: int, save_fn: Callable[[str], None]) -> str:
+    """Save and push a weights-only snapshot at ``runs/<job>/snap/step-<step>``.
+
+    Unlike checkpoints, snapshots are kept after later saves and after cleanup_checkpoints.
+    The local copy is removed once pushed, since the VM disk is small.
+    """
+    rel = f"runs/{job_name}/snap/step-{step}"
+    local = storage.local_path(rel)
+    local.mkdir(parents=True, exist_ok=True)
+    save_fn(str(local))
+    storage.push(rel)
+    shutil.rmtree(local, ignore_errors=True)
+    return rel
+
+
 def next_oom_profile(attempt: int, job: dict) -> dict:
     """Return the settings for OOM attempt 0, 1, or 2."""
     if attempt >= 3:
@@ -139,6 +154,27 @@ def _default_trainer_factory(
             )
             return control
 
+    snapshot_steps = {int(x) for x in job.get("snapshot_steps") or []}
+
+    class SnapshotCallback(TrainerCallback):
+        trainer = None  # set after the trainer exists
+
+        def on_step_end(self, args, state, control, **kwargs):
+            step = int(state.global_step)
+            if step in snapshot_steps and self.trainer is not None:
+                def save(path: str) -> None:
+                    self.trainer.save_model(path)
+                    tok = getattr(self.trainer, "processing_class", None)
+                    if tok is not None:
+                        tok.save_pretrained(path)
+
+                try:
+                    publish_snapshot(storage, job_name, step, save)
+                except Exception as exc:  # a failed snapshot must not kill an hour of training
+                    print(f"SNAPSHOT FAILED at step {step}: {exc!r}", flush=True)
+            return control
+
+    snapshot_callback = SnapshotCallback()
     args = SFTConfig(
         output_dir=str(output_dir),
         max_steps=int(job["max_steps"]),
@@ -167,13 +203,15 @@ def _default_trainer_factory(
     )
     # TRL 1.17.1's dataset preparation appends tokenizer.eos_token to a
     # completion only when it does not already end with that token.
-    return SFTTrainer(
+    trainer = SFTTrainer(
         model=model,
         args=args,
         train_dataset=dataset,
         processing_class=tokenizer,
-        callbacks=[PublishCheckpointCallback()],
+        callbacks=[PublishCheckpointCallback(), snapshot_callback],
     )
+    snapshot_callback.trainer = trainer
+    return trainer
 
 
 def _reset_peak_memory() -> None:
@@ -324,6 +362,7 @@ def run_job(
         "grad_accum": job["grad_accum"],
         "optim": job["optim"],
         "oom_attempt": attempt,
+        "snapshot_steps": job.get("snapshot_steps"),
     }
     storage.write_text_remote(
         f"runs/{job_name}/manifest.json",

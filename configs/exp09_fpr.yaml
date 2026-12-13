@@ -1,0 +1,89 @@
+# Experiment 9: false positive rate of the trained students' correct MATH-500 answers for seeds 1 and 2 (paper Fig. 7),
+# same judge, prompt and passes as Experiment 8 (seed 0). Plan: user/experiments/exp_9/exp_09_plan.md.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  fewshot_math1: minerva1
+  fewshot_math2: minerva2
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  # 0.92 leaves KV cache after the 9B weights (16.7 GiB). 0.80 reported
+  # negative cache memory. Smaller models have room at this setting.
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+  t_mid: Qwen/Qwen3.5-4B-Base
+  student_old: Qwen/Qwen3-1.7B-Base
+  student_tiny: Qwen/Qwen3-0.6B-Base
+
+flop_params_billion:
+  wc: 1.88
+  se: 7.94
+  t_small: 0.75
+  t_mid: 4.21
+
+jobs:
+  e9_fpr_students_s1_sample:
+    stage: fpr
+    mode: students_sample
+    problems: data/math500.jsonl
+    arms: {wc: e7_eval_wc_1000_s1_os, se: e7_eval_se_1000_s1_os}
+    expected_answers: 500
+  e9_fpr_students_s1_judge:
+    stage: fpr
+    mode: judge
+    sample: e9_fpr_students_s1_sample
+    model: openai/gpt-oss-20b
+    fallback_model: Qwen/Qwen3-8B
+    passes: 3
+    reasoning_effort: medium
+    max_tokens: 4096
+    max_model_len: 8192
+    gpu_memory_utilization: 0.92
+  e9_fpr_students_s1_score:
+    stage: fpr
+    mode: students_score
+    sample: e9_fpr_students_s1_sample
+    judge: e9_fpr_students_s1_judge
+    resamples: 2000
+  e9_fpr_students_s2_sample:
+    stage: fpr
+    mode: students_sample
+    problems: data/math500.jsonl
+    arms: {wc: e7_eval_wc_1000_s2_os, se: e7_eval_se_1000_s2_os}
+    expected_answers: 500
+  e9_fpr_students_s2_judge:
+    stage: fpr
+    mode: judge
+    sample: e9_fpr_students_s2_sample
+    model: openai/gpt-oss-20b
+    fallback_model: Qwen/Qwen3-8B
+    passes: 3
+    reasoning_effort: medium
+    max_tokens: 4096
+    max_model_len: 8192
+    gpu_memory_utilization: 0.92
+  e9_fpr_students_s2_score:
+    stage: fpr
+    mode: students_score
+    sample: e9_fpr_students_s2_sample
+    judge: e9_fpr_students_s2_judge
+    resamples: 2000
