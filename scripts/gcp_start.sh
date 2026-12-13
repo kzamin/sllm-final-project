@@ -10,8 +10,8 @@
 set -euo pipefail
 
 PROJECT=scaling-llms-513902
-ZONE=us-central1-a
-VM=sllm-l4
+ZONE="${ZONE:-us-central1-a}"
+VM="${VM:-sllm-l4}"
 SSH=(gcloud compute ssh "$VM" --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap --quiet)
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 

@@ -130,3 +130,7 @@ def test_ordered_plan_follows_file_order():
         ("build_sft", "e_more"),
         ("report", ""),
     ]
+
+
+def test_one_shot_prompt_kind():
+    assert prompt_kind({"stage": "sample", "prompt": "fewshot_math1"}) == "fewshot_math1"

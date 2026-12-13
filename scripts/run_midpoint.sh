@@ -61,6 +61,12 @@ while IFS=$'\t' read -r stage job; do
     build_sft)
       "$SAMPLE_PY" -m sllm.build_sft --config "$CFG" --job "$job"
       ;;
+    bench)
+      "$SAMPLE_PY" -m scripts.bench.run --config "$CFG" --job "$job"
+      ;;
+    fpr)
+      "$SAMPLE_PY" -m sllm.fpr --config "$CFG" --job "$job"
+      ;;
     train)
       "$TRAIN_PY" -m sllm.train --config "$CFG" --job "$job"
       ;;

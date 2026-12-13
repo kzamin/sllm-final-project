@@ -1,0 +1,138 @@
+# Experiment 8: generation speed on one L4 (plan: user/experiments/exp_8/exp_08_plan.md).
+# vLLM variants (FP8, speculative decoding), SGLang from the official docker image (diagnosing the Exp 7 gap),
+# TensorRT-LLM in its container. Jobs run in file order, one driver process per job, so no CUDA memory is shared.
+# Earlier outputs (e7_*) are never written. A variant is a config entry; see scripts/bench/variants.py.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  fewshot_math1: minerva1
+  fewshot_math2: minerva2
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+  t_mid: Qwen/Qwen3.5-4B-Base
+  student_old: Qwen/Qwen3-1.7B-Base
+  student_tiny: Qwen/Qwen3-0.6B-Base
+
+flop_params_billion:
+  wc: 1.88
+  se: 7.94
+  t_small: 0.75
+  t_mid: 4.21
+
+jobs:
+  # Harness check on 16 problems (about 10 min): production + greedy, plain and with MTP speculative decoding.
+  e8_smoke:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    limit_problems: 16
+    budget_s: 1800
+    deadline_s: 600
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 64}
+    variants:
+      - {name: smoke_bf16, engine: vllm, models: [2b], modes: [production, greedy]}
+      - {name: smoke_mtp1, engine: vllm, models: [2b], modes: [production, greedy, sweep], sweep: [1],
+         speculative_config: {method: mtp, num_speculative_tokens: 1}, method_fallbacks: [qwen3_next_mtp, qwen3_5_mtp]}
+
+  # Part A. Single-factor changes from a BF16 control; then combinations. 9B variants with 64+ sequences send
+  # 4 requests per problem so there are at least 4x as many requests as are in flight.
+  e8_vllm:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 16200
+    deadline_s: 1200
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 256}
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 1, in_flight: 32, max_num_seqs: 32}
+    variants:
+      # control: 3 production repeats with different request seeds, 2 greedy runs (run-to-run agreement), latency sweep
+      - {name: bf16, engine: vllm, models: [2b, 9b], repeats: 3, greedy_repeats: 2, modes: [production, greedy, sweep], sweep: [1, 4, 16]}
+      - {name: fp8, engine: vllm, models: [2b, 9b], quantization: fp8, weight_bits: 8, modes: [production, greedy, sweep], sweep: [1, 4, 16]}
+      - {name: ngram3, engine: vllm, models: [2b, 9b], modes: [production, greedy, sweep], sweep: [1, 4, 16],
+         speculative_config: {method: ngram, num_speculative_tokens: 3, prompt_lookup_max: 4}}
+      - {name: mtp1, engine: vllm, models: [2b, 9b], modes: [production, greedy, sweep], sweep: [1, 4, 16],
+         speculative_config: {method: mtp, num_speculative_tokens: 1}, method_fallbacks: [qwen3_next_mtp, qwen3_5_mtp]}
+      - {name: mtp2, engine: vllm, models: [2b, 9b], modes: [production, greedy],
+         speculative_config: {method: mtp, num_speculative_tokens: 2}, method_fallbacks: [qwen3_next_mtp, qwen3_5_mtp]}
+      # more sequences. bf16_bs64 separates the batch-size effect from FP8 (BF16 left only 2.9 GB of KV cache at 32).
+      - {name: bf16_bs64, engine: vllm, models: [9b], max_num_seqs: 64, in_flight: 64, requests_per_problem: 4}
+      - {name: fp8_bs64, engine: vllm, models: [9b], quantization: fp8, weight_bits: 8, max_num_seqs: 64, in_flight: 64, requests_per_problem: 4}
+      - {name: fp8_bs128, engine: vllm, models: [9b], quantization: fp8, weight_bits: 8, max_num_seqs: 128, in_flight: 128, requests_per_problem: 4}
+      - {name: bs512, engine: vllm, models: [2b], max_num_seqs: 512, max_num_batched_tokens: 0, in_flight: 512, requests_per_problem: 8}
+      - {name: fp8_kv, engine: vllm, models: [2b], quantization: fp8, weight_bits: 8, extra_args: ["--kv-cache-dtype", "fp8"]}
+      - {name: fp8_kv_bs128, engine: vllm, models: [9b], quantization: fp8, weight_bits: 8, max_num_seqs: 128, in_flight: 128,
+         requests_per_problem: 4, extra_args: ["--kv-cache-dtype", "fp8"]}
+      - {name: fp8_bs64_mtp1, engine: vllm, models: [9b], quantization: fp8, weight_bits: 8, max_num_seqs: 64, in_flight: 64, requests_per_problem: 4,
+         speculative_config: {method: mtp, num_speculative_tokens: 1}, method_fallbacks: [qwen3_next_mtp, qwen3_5_mtp]}
+      - {name: fp8_bs64_ngram3, engine: vllm, models: [9b], quantization: fp8, weight_bits: 8, max_num_seqs: 64, in_flight: 64, requests_per_problem: 4,
+         speculative_config: {method: ngram, num_speculative_tokens: 3, prompt_lookup_max: 4}}
+      # last: a hybrid draft model plus the 9B in BF16 may not fit
+      - {name: draft08_k3, engine: vllm, models: [9b], modes: [production, greedy],
+         speculative_config: {method: draft_model, model: Qwen/Qwen3.5-0.8B-Base, num_speculative_tokens: 3}}
+      # control again at the end of the job: a session-drift check (a second server start)
+      - {name: bf16_end, engine: vllm, models: [2b, 9b], modes: [production, greedy]}
+
+  # Part C. TensorRT-LLM, alone in a fresh process (the TensorRT-LLM image is already on sllm-l4). At most 60 minutes.
+  e8_trtllm:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 3600
+    deadline_s: 600
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 128}
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 1, in_flight: 32}
+    variants:
+      - {name: cuda_smoke, engine: trtllm, kind: cuda_smoke}
+      - {name: trt0, engine: trtllm, models: [2b], group: trt, restore_stop: true, setup_timeout_s: 1500, mem_fraction: 0.80,
+         extra_args: ["--max_batch_size", "128", "--max_num_tokens", "8192"], modes: [production, greedy, sweep], sweep: [1, 16, 64]}
+      - {name: trt1, engine: trtllm, models: [2b], group: trt, restore_stop: true, setup_timeout_s: 1200, mem_fraction: 0.60,
+         extra_args: ["--max_batch_size", "32"]}
+      - {name: trt2, engine: trtllm, models: [2b], group: trt, restore_stop: true, setup_timeout_s: 1200, mem_fraction: 0.40,
+         extra_args: ["--max_batch_size", "16"], llm_api_options: {disable_overlap_scheduler: true}}
+      - {name: trt9b, engine: trtllm, models: [9b], restore_stop: true, setup_timeout_s: 1500, mem_fraction: 0.50,
+         extra_args: ["--max_batch_size", "32"], deadline_s: 600}
+
+  # Part B. Why is SGLang slow? Official image, engine defaults first, then one change at a time. Exp 7's numbers
+  # point at a concurrency cap (2B flat above 64 in flight; 9B about 2 running requests), so the cap is tested first.
+  # Flags this image does not list are skipped and recorded. 9B cells have a 7-minute deadline: a slow engine is
+  # measured on the requests it finished, not waited for.
+  e8_sglang:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 6300
+    deadline_s: 900
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 256}
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 1, in_flight: 32}
+    variants:
+      - {name: docker_default, engine: sglang_docker, models: [2b, 9b], repeats: 2, modes: [production, greedy, sweep], sweep: [1, 16, 64], deadline_s: 420}
+      - {name: maxreq, engine: sglang_docker, models: [2b, 9b], deadline_s: 420,
+         extra_args_by_model: {2b: ["--max-running-requests", "256"], 9b: ["--max-running-requests", "64"]}}
+      - {name: mamba_bf16, engine: sglang_docker, models: [2b, 9b], deadline_s: 420, extra_args: ["--mamba-ssm-dtype", "bfloat16"]}
+      - {name: memfrac, engine: sglang_docker, models: [2b, 9b], deadline_s: 420,
+         extra_args_by_model: {2b: ["--mem-fraction-static", "0.90"], 9b: ["--mem-fraction-static", "0.90"]}}
+      - {name: exp7_flags, engine: sglang_docker, models: [2b, 9b], deadline_s: 420,
+         extra_args: ["--attention-backend", "triton", "--sampling-backend", "pytorch"]}
+      - {name: no_radix, engine: sglang_docker, models: [2b], extra_args: ["--disable-radix-cache"]}
+      - {name: cudagraph, engine: sglang_docker, models: [2b], extra_args: ["--cuda-graph-max-bs", "256"]}

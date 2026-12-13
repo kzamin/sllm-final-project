@@ -96,6 +96,8 @@ def prompt_kind(job: dict) -> str:
     name = job.get("prompt", "fewshot_math")
     if name == "fewshot_math":
         return "fewshot_math"
+    if name == "fewshot_math1":
+        return "fewshot_math1"
     if name == "fewshot_math2":
         return "fewshot_math2"
     if name == "zeroshot":

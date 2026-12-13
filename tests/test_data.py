@@ -123,3 +123,13 @@ def test_contamination_match():
     collapsed = " ".join(tail.split())
     assert contamination_match(spaced, collapsed[:50])
     assert not contamination_match(spaced, "nope " + collapsed[:50])
+
+
+def test_one_shot_prompt_uses_only_the_first_exemplar():
+    samples = fewshot_samples()
+    prompt = build_prompt("What is 1+1?", "fewshot_math1")
+    assert prompt == format_exemplar(samples[0]) + "\n\nProblem:\nWhat is 1+1?\n\nSolution:"
+    assert prompt.count("Final Answer: The final answer is") == 1
+    assert samples[1]["problem"] not in prompt
+    # The two-shot prompt starts with the one-shot exemplar block.
+    assert build_prompt("What is 1+1?", "fewshot_math2").startswith(format_exemplar(samples[0]))

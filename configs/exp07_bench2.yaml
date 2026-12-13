@@ -1,0 +1,55 @@
+# Experiment 7 Part D, rerun of SGLang only (first attempt failed: FlashInfer needs nvcc). Part D: inference engine benchmark (vLLM, SGLang, Transformers, TensorRT-LLM) on 250 problems.
+# Own venvs/containers per engine; ~/work/venv (production vLLM) is never touched.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  fewshot_math1: minerva1
+  fewshot_math2: minerva2
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  # 0.92 leaves KV cache after the 9B weights (16.7 GiB). 0.80 reported
+  # negative cache memory. Smaller models have room at this setting.
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+  t_mid: Qwen/Qwen3.5-4B-Base
+  student_old: Qwen/Qwen3-1.7B-Base
+  student_tiny: Qwen/Qwen3-0.6B-Base
+
+flop_params_billion:
+  wc: 1.88
+  se: 7.94
+  t_small: 0.75
+  t_mid: 4.21
+
+jobs:
+  e7_bench2:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    # Order matters: the production engine first, so the main comparison finishes early.
+    engines: [sglang]
+    repeats: 3
+    trtllm_setup_s: 3600        # 60 minutes at most, then the error is recorded and the engine dropped
+    hf_deadline_s: 900
+    trtllm_skip_9b: true        # 9B BF16 weights do not leave room for TensorRT-LLM's engine build on 24 GB
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 256, sweep: [1, 4, 16, 32, 64, 128], hf_batch: 32}
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 1, in_flight: 32, sweep: [1, 4, 16, 32], max_num_seqs: 32, hf_batch: 4}

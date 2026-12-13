@@ -101,6 +101,8 @@ def contamination_match(problem: str, continuation: str) -> bool:
 def build_prompt(problem: str, kind: str, template: str | None = None) -> str:
     if kind == "fewshot_math":
         return build_fewshot_prompt(problem)
+    if kind == "fewshot_math1":
+        return build_fewshot_prompt(problem, shots=1)
     if kind == "fewshot_math2":
         return build_fewshot_prompt(problem, shots=2)
     if kind == "zeroshot":
