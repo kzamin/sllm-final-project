@@ -213,3 +213,68 @@ def test_snapshots_are_kept_pushed_and_removed_locally(monkeypatch, tmp_path):
     assert storage.remote_path("runs/train_poc_wc/snap/step-4/model.txt").read_text() == "w4"
     assert not storage.local_path("runs/train_poc_wc/snap/step-2").exists()
     assert not storage.exists("runs/train_poc_wc/checkpoints")
+
+
+def test_training_mode_validation_and_lora_config():
+    from sllm.train import build_lora_config, validate_training_mode
+
+    assert validate_training_mode({"training_mode": "full", "full_finetune": True, "dtype": "bfloat16"}) == "full"
+    assert validate_training_mode({"training_mode": "lora", "full_finetune": False, "dtype": "bfloat16"}) == "lora"
+    assert validate_training_mode({"training_mode": "qlora", "full_finetune": False, "dtype": "bfloat16"}) == "qlora"
+    with pytest.raises(ValueError, match="unsupported training_mode"):
+        validate_training_mode({"training_mode": "dora", "dtype": "bfloat16"})
+    with pytest.raises(ValueError, match="full_finetune=true"):
+        validate_training_mode({"training_mode": "full", "full_finetune": False, "dtype": "bfloat16"})
+    cfg = build_lora_config({"lora_r": 8, "lora_alpha": 16, "lora_target_modules": ["q_proj", "v_proj"]})
+    assert cfg["r"] == 8 and cfg["lora_alpha"] == 16 and cfg["target_modules"] == ["q_proj", "v_proj"]
+    assert build_lora_config({})["target_modules"] == "all-linear"
+
+
+def test_manifest_logs_mode_packing_and_param_counts(monkeypatch, tmp_path):
+    cfg, storage = _config_and_storage(monkeypatch, tmp_path)
+    cfg["jobs"]["train_poc_wc"].update(
+        training_mode="lora", full_finetune=False, packing=True, lora_r=16, lora_alpha=32
+    )
+
+    class _P:
+        def __init__(self, n, grad):
+            self._n, self.requires_grad = n, grad
+
+        def numel(self):
+            return self._n
+
+    class _Model:
+        def parameters(self):
+            return [_P(900, False), _P(100, True)]
+
+    class _TrainerWithModel(FakeTrainer):
+        def __init__(self):
+            super().__init__()
+            self.model = _Model()
+
+    manifest = run_job(cfg, storage, "train_poc_wc", lambda **kw: _TrainerWithModel())
+    assert manifest["training_mode"] == "lora"
+    assert manifest["packing"] is True
+    assert manifest["trainable_params"] == 100
+    assert manifest["total_params"] == 1000
+    assert manifest["trainable_pct"] == 10.0
+    assert manifest["lora_config"]["r"] == 16
+    # Packed token estimate: 7 steps x 16 batch x 1024 max_seq_len
+    assert manifest["trained_tokens_estimate"] == 7 * 16 * 1024
+
+
+def test_exp12_train_config_resolves_all_five_methods():
+    from sllm.config import get_job, job_plan
+
+    cfg = load_config("configs/exp12_train.yaml")
+    plan = job_plan(cfg)
+    trains = [name for stage, name in plan if stage == "train"]
+    assert trains == [
+        "e12_tr_bf16_full",
+        "e12_tr_qlora_nf4",
+        "e12_tr_lora_bf16",
+        "e12_tr_adamw8bit",
+        "e12_tr_packed_fused",
+    ]
+    assert get_job(cfg, "e12_tr_qlora_nf4")["training_mode"] == "qlora"
+    assert get_job(cfg, "e12_tr_packed_fused")["packing"] is True

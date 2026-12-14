@@ -1,8 +1,9 @@
-"""BF16 full fine-tuning with remotely resumable checkpoints."""
+"""BF16 full fine-tuning, LoRA, QLoRA, and sequence packing with remotely resumable checkpoints."""
 
 from __future__ import annotations
 
 import argparse
+import gc
 import importlib.metadata
 import importlib.util
 import inspect
@@ -18,6 +19,45 @@ from typing import Any, Callable
 
 from sllm.config import code_version, get_job, load_config, setup_logging
 from sllm.storage import Storage
+
+TRAINING_MODES = ("full", "lora", "qlora")
+
+
+def validate_training_mode(job: dict) -> str:
+    """Validate and return ``training_mode`` (full | lora | qlora)."""
+    mode = str(job.get("training_mode", "full")).strip().lower()
+    if mode not in TRAINING_MODES:
+        raise ValueError(f"unsupported training_mode {mode!r}; expected one of {TRAINING_MODES}")
+    if mode == "full" and job.get("full_finetune") is not True:
+        raise ValueError("training_mode=full requires full_finetune=true")
+    if job.get("dtype") != "bfloat16":
+        raise ValueError("train.py requires dtype=bfloat16 as compute/weight dtype")
+    return mode
+
+
+def build_lora_config(job: dict) -> dict[str, Any]:
+    """Build PEFT LoraConfig keyword arguments from a job dict (dependency-free)."""
+    target = job.get("lora_target_modules", "all-linear")
+    return {
+        "r": int(job.get("lora_r", 16)),
+        "lora_alpha": int(job.get("lora_alpha", 32)),
+        "lora_dropout": float(job.get("lora_dropout", 0.05)),
+        "target_modules": list(target) if isinstance(target, (list, tuple)) else str(target),
+        "bias": "none",
+        "task_type": "CAUSAL_LM",
+    }
+
+
+def _param_counts(model: Any) -> tuple[int | None, int | None]:
+    if model is None or not hasattr(model, "parameters"):
+        return None, None
+    trainable = total = 0
+    for p in model.parameters():
+        n = int(p.numel())
+        total += n
+        if getattr(p, "requires_grad", False):
+            trainable += n
+    return trainable, total
 
 
 def publish_checkpoint(
@@ -112,16 +152,14 @@ def _default_trainer_factory(
     resume_path: Path | None = None,
 ):
     # Heavy training dependencies stay out of module import so CPU tests do not
-    # need torch, datasets, transformers, or TRL installed.
+    # need torch, datasets, transformers, peft, or TRL installed.
     import torch
     from datasets import load_dataset
     from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerCallback
     from trl import SFTConfig, SFTTrainer
 
-    if job.get("full_finetune") is not True:
-        raise ValueError("train.py supports BF16 full fine-tuning only")
-    if job.get("dtype") != "bfloat16":
-        raise ValueError("train.py requires dtype=bfloat16; weight quantization is not supported")
+    mode = validate_training_mode(job)
+    packing = bool(job.get("packing", False))
 
     tokenizer = AutoTokenizer.from_pretrained(job["model_path"])
     # Qwen3.5 checkpoints are saved with "model.language_model." key names that
@@ -129,13 +167,33 @@ def _default_trainer_factory(
     # from_pretrained maps them, so load the checkpoint weights here. Trainer
     # then restores the optimizer, scheduler and step.
     weights = str(resume_path) if resume_path is not None else job["model_path"]
-    model = AutoModelForCausalLM.from_pretrained(weights, dtype=torch.bfloat16)
+    if mode == "qlora":
+        from transformers import BitsAndBytesConfig
+
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+        model = AutoModelForCausalLM.from_pretrained(
+            weights, quantization_config=bnb_config, dtype=torch.bfloat16, device_map="auto"
+        )
+    else:
+        model = AutoModelForCausalLM.from_pretrained(weights, dtype=torch.bfloat16)
     model.config.use_cache = False
+
+    peft_config = None
+    if mode in ("lora", "qlora"):
+        from peft import LoraConfig
+
+        peft_config = LoraConfig(**build_lora_config(job))
 
     dataset = load_dataset("json", data_files=str(train_path), split="train")
     if not {"prompt", "completion"}.issubset(dataset.column_names):
         raise ValueError("SFT data must contain prompt and completion columns")
-    if "completion_only_loss" not in inspect.signature(SFTConfig).parameters:
+    sft_params = inspect.signature(SFTConfig).parameters
+    if "completion_only_loss" not in sft_params:
         raise RuntimeError(
             "installed TRL cannot explicitly enable completion-only loss; "
             "install TRL 1.17.1 or newer"
@@ -175,7 +233,7 @@ def _default_trainer_factory(
             return control
 
     snapshot_callback = SnapshotCallback()
-    args = SFTConfig(
+    sft_kwargs: dict[str, Any] = dict(
         output_dir=str(output_dir),
         max_steps=int(job["max_steps"]),
         per_device_train_batch_size=int(job["per_device_batch_size"]),
@@ -201,15 +259,23 @@ def _default_trainer_factory(
         optim=job["optim"],
         completion_only_loss=True,
     )
+    if packing:
+        if "packing" not in sft_params:
+            raise RuntimeError("installed TRL SFTConfig does not support packing=True")
+        sft_kwargs["packing"] = True
+    args = SFTConfig(**sft_kwargs)
     # TRL 1.17.1's dataset preparation appends tokenizer.eos_token to a
     # completion only when it does not already end with that token.
-    trainer = SFTTrainer(
+    trainer_kwargs: dict[str, Any] = dict(
         model=model,
         args=args,
         train_dataset=dataset,
         processing_class=tokenizer,
         callbacks=[PublishCheckpointCallback(), snapshot_callback],
     )
+    if peft_config is not None:
+        trainer_kwargs["peft_config"] = peft_config
+    trainer = SFTTrainer(**trainer_kwargs)
     snapshot_callback.trainer = trainer
     return trainer
 
@@ -268,6 +334,8 @@ def run_job(
     job = get_job(cfg, job_name)
     if job.get("stage") != "train":
         raise ValueError(f"{job_name} is not a train job")
+    mode = validate_training_mode(job)
+    packing = bool(job.get("packing", False))
     attempt = int(os.environ.get("SLLM_OOM_ATTEMPT", "0"))
     job.update(next_oom_profile(attempt, job))
 
@@ -307,12 +375,47 @@ def run_job(
         result = trainer.train(resume_from_checkpoint=str(resume_path))
     training_seconds = time.perf_counter() - training_started
     peak_memory = _peak_memory_bytes()
+    trainable_params, total_params = _param_counts(getattr(trainer, "model", None))
+    trainable_pct = (
+        100.0 * trainable_params / total_params
+        if trainable_params is not None and total_params
+        else None
+    )
 
     final_rel = f"runs/{job_name}/final"
     final_path = storage.local_path(final_rel)
     final_path.mkdir(parents=True, exist_ok=True)
-    trainer.save_model(str(final_path))
     tokenizer = getattr(trainer, "processing_class", None) or getattr(trainer, "tokenizer", None)
+    merge_adapter = bool(job.get("merge_adapter", mode in ("lora", "qlora")))
+    if mode in ("lora", "qlora") and merge_adapter and hasattr(getattr(trainer, "model", None), "merge_and_unload"):
+        # Always keep the raw adapter copy; for QLoRA reload the BF16 base before merging
+        # so merged weights do not inherit 4-bit NF4 dequantization artefacts.
+        adapter_rel = f"runs/{job_name}/adapter"
+        adapter_path = storage.local_path(adapter_rel)
+        adapter_path.mkdir(parents=True, exist_ok=True)
+        trainer.save_model(str(adapter_path))
+        storage.push(adapter_rel)
+        if mode == "qlora":
+            import torch
+            from peft import PeftModel
+            from transformers import AutoModelForCausalLM
+
+            del trainer.model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            base = AutoModelForCausalLM.from_pretrained(job["model_path"], dtype=torch.bfloat16)
+            merged = PeftModel.from_pretrained(base, str(adapter_path)).merge_and_unload()
+            merged.save_pretrained(str(final_path))
+            del merged, base
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        else:
+            merged = trainer.model.merge_and_unload()
+            merged.save_pretrained(str(final_path))
+    else:
+        trainer.save_model(str(final_path))
     if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
         tokenizer.save_pretrained(final_path)
     storage.push(final_rel)
@@ -323,7 +426,11 @@ def run_job(
     session_steps = max(0, steps - resumed_from_step)
     token_count = _dataset_tokens(trainer)
     trained_tokens = None
-    if token_count is not None and rows:
+    if packing:
+        # Packed sequences fill up to max_seq_len tokens per row.
+        drawn = session_steps * int(job["per_device_batch_size"]) * int(job["grad_accum"])
+        trained_tokens = int(drawn * int(job["max_seq_len"]))
+    elif token_count is not None and rows:
         # Estimate: mean tokens per row times examples drawn in this session.
         drawn = session_steps * int(job["per_device_batch_size"]) * int(job["grad_accum"])
         trained_tokens = int(token_count / rows * drawn)
@@ -335,10 +442,18 @@ def run_job(
             "trl": _version("trl"),
             "torch": _version("torch"),
             "transformers": _version("transformers"),
+            "peft": _version("peft"),
+            "bitsandbytes": _version("bitsandbytes"),
         },
         "gpu": _gpu_name(),
         "started_at": started_at,
         "ended_at": _utc_now(),
+        "training_mode": mode,
+        "packing": packing,
+        "lora_config": build_lora_config(job) if mode in ("lora", "qlora") else None,
+        "trainable_params": trainable_params,
+        "total_params": total_params,
+        "trainable_pct": trainable_pct,
         "training_seconds": training_seconds,
         "steps": steps,
         "max_steps": int(job["max_steps"]),
