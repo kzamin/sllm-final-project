@@ -27,6 +27,12 @@ SAMPLE_PY="${SLLM_PYTHON:-python}"
 TRAIN_PY="${SLLM_TRAIN_PYTHON:-$SAMPLE_PY}"
 mkdir -p "$SLLM_LOCAL/logs"
 
+# LoRA/QLoRA configs need peft. Install it only when a config asks for it and never upgrade pinned packages.
+if grep -qE "training_mode: *(lora|qlora)" "$CFG" && ! "$TRAIN_PY" -c "import peft" 2>/dev/null; then
+  "$TRAIN_PY" -m pip install --quiet --upgrade-strategy only-if-needed "peft==0.18.1"
+  "$TRAIN_PY" -c "import peft, trl, transformers, torch, bitsandbytes; print('peft', peft.__version__, 'trl', trl.__version__, 'transformers', transformers.__version__, 'torch', torch.__version__)"
+fi
+
 sync_logs() {
   [[ -d "$SLLM_LOCAL/logs" ]] || return 0
   if [[ "$SLLM_REMOTE" == gs://* ]]; then
