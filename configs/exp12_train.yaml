@@ -94,7 +94,7 @@ jobs:
     dedup: false
 
   # 12.A1: BF16 full fine-tune baseline (exact Exp 6-9 recipe, 300 steps)
-  e12_tr_bf16_full:
+  e12_train_bf16_full:
     stage: train
     model: t_small
     data: e6_sft_wc_1000
@@ -106,14 +106,14 @@ jobs:
     lr: 1.0e-5
   e12_eval_bf16_full_fs:
     stage: sample
-    model: e12_tr_bf16_full/final
+    model: e12_train_bf16_full/final
     problems: data/math500.jsonl
     prompt: fewshot_math
     n: 1
     temperature: 0.0
 
   # 12.A2: QLoRA (4-bit NF4 + LoRA r=16 + paged_adamw_8bit, merged into BF16 base at save)
-  e12_tr_qlora_nf4:
+  e12_train_qlora_nf4:
     stage: train
     model: t_small
     data: e6_sft_wc_1000
@@ -130,14 +130,14 @@ jobs:
     lr: 1.0e-4
   e12_eval_qlora_nf4_fs:
     stage: sample
-    model: e12_tr_qlora_nf4/final
+    model: e12_train_qlora_nf4/final
     problems: data/math500.jsonl
     prompt: fewshot_math
     n: 1
     temperature: 0.0
 
   # 12.A3: BF16 LoRA (isolates LoRA from NF4 dequantization overhead; merged at save)
-  e12_tr_lora_bf16:
+  e12_train_lora_bf16:
     stage: train
     model: t_small
     data: e6_sft_wc_1000
@@ -154,14 +154,14 @@ jobs:
     lr: 1.0e-4
   e12_eval_lora_bf16_fs:
     stage: sample
-    model: e12_tr_lora_bf16/final
+    model: e12_train_lora_bf16/final
     problems: data/math500.jsonl
     prompt: fewshot_math
     n: 1
     temperature: 0.0
 
   # 12.A4: 8-bit AdamW full fine-tune (same lr=1e-5, 100% trainable params)
-  e12_tr_adamw8bit:
+  e12_train_adamw8bit:
     stage: train
     model: t_small
     data: e6_sft_wc_1000
@@ -173,14 +173,14 @@ jobs:
     lr: 1.0e-5
   e12_eval_adamw8bit_fs:
     stage: sample
-    model: e12_tr_adamw8bit/final
+    model: e12_train_adamw8bit/final
     problems: data/math500.jsonl
     prompt: fewshot_math
     n: 1
     temperature: 0.0
 
   # 12.A5: Sequence packing + fused AdamW (token-matched ~960k tokens = 60 steps x 16 x 1024)
-  e12_tr_packed_fused:
+  e12_train_packed_fused:
     stage: train
     model: t_small
     data: e6_sft_wc_1000
@@ -194,7 +194,7 @@ jobs:
     save_steps: 30
   e12_eval_packed_fused_fs:
     stage: sample
-    model: e12_tr_packed_fused/final
+    model: e12_train_packed_fused/final
     problems: data/math500.jsonl
     prompt: fewshot_math
     n: 1

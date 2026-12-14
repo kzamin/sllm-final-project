@@ -270,11 +270,11 @@ def test_exp12_train_config_resolves_all_five_methods():
     plan = job_plan(cfg)
     trains = [name for stage, name in plan if stage == "train"]
     assert trains == [
-        "e12_tr_bf16_full",
-        "e12_tr_qlora_nf4",
-        "e12_tr_lora_bf16",
-        "e12_tr_adamw8bit",
-        "e12_tr_packed_fused",
+        "e12_train_bf16_full",
+        "e12_train_qlora_nf4",
+        "e12_train_lora_bf16",
+        "e12_train_adamw8bit",
+        "e12_train_packed_fused",
     ]
-    assert get_job(cfg, "e12_tr_qlora_nf4")["training_mode"] == "qlora"
-    assert get_job(cfg, "e12_tr_packed_fused")["packing"] is True
+    assert get_job(cfg, "e12_train_qlora_nf4")["training_mode"] == "qlora"
+    assert get_job(cfg, "e12_train_packed_fused")["packing"] is True
