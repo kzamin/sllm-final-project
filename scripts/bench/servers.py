@@ -38,9 +38,10 @@ class Server:
                  mem_fraction: float = 0.92, setup_timeout: int = 1800, extra_args: list[str] | None = None,
                  speculative_config: dict | None = None, quantization: str | None = None,
                  max_num_batched_tokens: int | None = None, llm_api_options: dict | None = None,
-                 dtype: str = "bfloat16") -> None:
+                 dtype: str = "bfloat16", enable_prefix_caching: bool = True) -> None:
         self.engine, self.model, self.log_path = engine, model, log_path
         self.dtype = dtype
+        self.enable_prefix_caching = bool(enable_prefix_caching)
         self.max_num_seqs, self.mem_fraction, self.setup_timeout = max_num_seqs, mem_fraction, setup_timeout
         self.extra_args = [str(a) for a in (extra_args or [])]
         self.speculative_config, self.quantization = speculative_config, quantization
@@ -56,9 +57,10 @@ class Server:
     def command(self) -> list[str]:
         m = self.model
         if self.engine == "vllm":
+            pc_flag = "--enable-prefix-caching" if self.enable_prefix_caching else "--no-enable-prefix-caching"
             cmd = [VLLM_BIN, "serve", m, "--port", str(self.port), "--dtype", self.dtype,
                    "--max-model-len", "4096", "--gpu-memory-utilization", str(self.mem_fraction),
-                   "--enable-prefix-caching", "--limit-mm-per-prompt", '{"image":0,"video":0}',
+                   pc_flag, "--limit-mm-per-prompt", '{"image":0,"video":0}',
                    "--language-model-only"]
             if self.max_num_seqs:
                 cmd += ["--max-num-seqs", str(self.max_num_seqs)]
@@ -151,6 +153,10 @@ class Server:
                          ("kv_cache_gb", r"(?:Available KV cache memory|KV cache.*?size)[: ]+([0-9.]+) GiB")):
             m = re.search(pat, text)
             out[key] = float(m.group(1)) if m else None
+        out["prefix_cache_disabled_in_log"] = bool(re.search(
+            r"(?:prefix caching is not supported|disabling prefix caching|prefix caching.*disabled)",
+            text, re.I,
+        ))
         return out
 
     def prefix_counters(self) -> tuple[float, float] | None:
