@@ -1,0 +1,306 @@
+# Experiment 13: methodology checks that need a GPU.
+# 13.2 length cap: untuned, WC s0 and SE s0 on MATH-500 4-shot with max_tokens 2048 (Exp 6-9 used 1024).
+# 13.1 learning rate: WC and SE seed 0 trained at lr 1e-6 (the paper's largest value; Exp 6-9 used 1e-5), 1,000 steps,
+# evaluated on MATH-2500 (data/math2500.jsonl, built by the same data stage as Exp 11) 4-shot and 0-shot.
+# Existing pools and SFT sets are DONE in the bucket and skipped.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+math_test_extra:
+  rel: data/math_test2000.jsonl
+  combined_rel: data/math2500.jsonl
+  splits_rel: data/math2500_splits.json
+  size: 2000
+  seed: 0
+
+prompts:
+  fewshot_math: minerva4
+  fewshot_math1: minerva1
+  fewshot_math2: minerva2
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+  t_mid: Qwen/Qwen3.5-4B-Base
+  student_old: Qwen/Qwen3-1.7B-Base
+  student_tiny: Qwen/Qwen3-0.6B-Base
+
+flop_params_billion:
+  wc: 1.88
+  se: 7.94
+  t_small: 0.75
+  t_mid: 4.21
+
+train_defaults:
+  full_finetune: true
+  dtype: bfloat16
+  cleanup_checkpoints: true
+  per_device_batch_size: 4
+  grad_accum: 4
+  lr: 1.0e-5
+  lr_scheduler: cosine
+  warmup_ratio: 0.03
+  max_seq_len: 1024
+  gradient_checkpointing: true
+  save_steps: 50
+  save_total_limit: 1
+
+jobs:
+  # Existing pools, SFT sets, and trained models (all DONE in the bucket; skipped on run).
+  pilot_wc100:
+    stage: sample
+    model: wc
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 42
+    seed: 2
+    limit: 100
+  pilot_se100:
+    stage: sample
+    model: se
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 10
+    seed: 1
+    limit: 100
+    max_num_seqs: 4
+    max_num_batched_tokens: 4096
+  e4_wc_p101_250:
+    stage: sample
+    model: wc
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 29
+    seed: 2
+    offset: 100
+    limit: 150
+  e4_se_p101_250:
+    stage: sample
+    model: se
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 7
+    seed: 1
+    offset: 100
+    limit: 150
+    shard_size: 50
+    max_num_seqs: 32
+    max_num_batched_tokens: 4096
+  e4_wc_p251_500:
+    stage: sample
+    model: wc
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 29
+    seed: 2
+    offset: 250
+    limit: 250
+  e4_se_p251_500:
+    stage: sample
+    model: se
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 7
+    seed: 1
+    offset: 250
+    limit: 250
+    shard_size: 50
+    max_num_seqs: 32
+    max_num_batched_tokens: 4096
+  e6_wc_p501_1000:
+    stage: sample
+    model: wc
+    problems: data/pilot1000.jsonl
+    prompt: fewshot_math
+    n: 29
+    seed: 2
+    offset: 500
+    limit: 500
+  e6_se_p501_1000:
+    stage: sample
+    model: se
+    problems: data/pilot1000.jsonl
+    prompt: fewshot_math
+    n: 7
+    seed: 1
+    offset: 500
+    limit: 500
+    max_num_seqs: 32
+    max_num_batched_tokens: 4096
+
+  e6_sft_wc_1000:
+    stage: build_sft
+    pools: [pilot_wc100, e4_wc_p101_250, e4_wc_p251_500, e6_wc_p501_1000]
+    max_sample_idx: 29
+    problem_limit: 1000
+    dedup: false
+  e6_sft_se_1000:
+    stage: build_sft
+    pools: [pilot_se100, e4_se_p101_250, e4_se_p251_500, e6_se_p501_1000]
+    max_sample_idx: 7
+    problem_limit: 1000
+    dedup: false
+  e9_sft_wc_1000_k7:
+    stage: build_sft
+    pools: [pilot_wc100, e4_wc_p101_250, e4_wc_p251_500, e6_wc_p501_1000]
+    max_sample_idx: 7
+    problem_limit: 1000
+    dedup: false
+  e9_sft_se_1000_k4:
+    stage: build_sft
+    pools: [pilot_se100, e4_se_p101_250, e4_se_p251_500, e6_se_p501_1000]
+    max_sample_idx: 4
+    problem_limit: 1000
+    dedup: false
+
+  e6_train_wc_1000_s0:
+    stage: train
+    model: t_small
+    data: e6_sft_wc_1000
+    seed: 0
+    max_steps: 1000
+  e6_train_se_1000_s0:
+    stage: train
+    model: t_small
+    data: e6_sft_se_1000
+    seed: 0
+    max_steps: 1000
+  e7_train_wc_1000_s1:
+    stage: train
+    model: t_small
+    data: e6_sft_wc_1000
+    seed: 1
+    max_steps: 1000
+  e7_train_se_1000_s1:
+    stage: train
+    model: t_small
+    data: e6_sft_se_1000
+    seed: 1
+    max_steps: 1000
+  e7_train_wc_1000_s2:
+    stage: train
+    model: t_small
+    data: e6_sft_wc_1000
+    seed: 2
+    max_steps: 1000
+  e7_train_se_1000_s2:
+    stage: train
+    model: t_small
+    data: e6_sft_se_1000
+    seed: 2
+    max_steps: 1000
+  e9_train_wc_1000_s3:
+    stage: train
+    model: t_small
+    data: e6_sft_wc_1000
+    seed: 3
+    max_steps: 1000
+    snapshot_steps: [200, 400, 600, 800]
+  e9_train_se_1000_s3:
+    stage: train
+    model: t_small
+    data: e6_sft_se_1000
+    seed: 3
+    max_steps: 1000
+    snapshot_steps: [200, 400, 600, 800]
+  e9_train_wc_1000_k7_s0:
+    stage: train
+    model: t_small
+    data: e9_sft_wc_1000_k7
+    seed: 0
+    max_steps: 1000
+    snapshot_steps: [200, 400, 600, 800]
+  e9_train_se_1000_k4_s0:
+    stage: train
+    model: t_small
+    data: e9_sft_se_1000_k4
+    seed: 0
+    max_steps: 1000
+    snapshot_steps: [200, 400, 600, 800]
+  # 13.2: length cap 2048 on MATH-500, 4-shot greedy
+  e13_eval_untuned_tok2048_fs:
+    stage: sample
+    model: t_small
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+    max_tokens: 2048
+  e13_eval_wc_s0_tok2048_fs:
+    stage: sample
+    model: e6_train_wc_1000_s0/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+    max_tokens: 2048
+  e13_eval_se_s0_tok2048_fs:
+    stage: sample
+    model: e6_train_se_1000_s0/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+    max_tokens: 2048
+  # 13.1: paper learning rate 1e-6
+  e13_train_wc_1000_lr1e6_s0:
+    stage: train
+    model: t_small
+    data: e6_sft_wc_1000
+    seed: 0
+    max_steps: 1000
+    lr: 1.0e-6
+    snapshot_steps: [500]
+  e13_eval_wc_lr1e6_m2500_fs:
+    stage: sample
+    model: e13_train_wc_1000_lr1e6_s0/final
+    problems: data/math2500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  e13_eval_wc_lr1e6_m2500_zs:
+    stage: sample
+    model: e13_train_wc_1000_lr1e6_s0/final
+    problems: data/math2500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
+  e13_train_se_1000_lr1e6_s0:
+    stage: train
+    model: t_small
+    data: e6_sft_se_1000
+    seed: 0
+    max_steps: 1000
+    lr: 1.0e-6
+    snapshot_steps: [500]
+  e13_eval_se_lr1e6_m2500_fs:
+    stage: sample
+    model: e13_train_se_1000_lr1e6_s0/final
+    problems: data/math2500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  e13_eval_se_lr1e6_m2500_zs:
+    stage: sample
+    model: e13_train_se_1000_lr1e6_s0/final
+    problems: data/math2500.jsonl
+    prompt: zeroshot
+    n: 1
+    temperature: 0.0
