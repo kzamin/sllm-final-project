@@ -1,0 +1,201 @@
+# Experiment 12 (Part A): single-L4 training optimization comparison on a 300-step WC subset.
+# Compares BF16 full FT baseline, QLoRA (4-bit NF4), BF16 LoRA, 8-bit AdamW full FT, and
+# sequence packing + fused AdamW (token-matched ~960k tokens), each evaluated on MATH-500 4-shot.
+# Requires pinned `peft` installed in the VM training venv (--upgrade-strategy only-if-needed).
+# Provisioning-agnostic; existing pools and e6_sft_wc_1000 are DONE in the bucket and skipped.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  fewshot_math1: minerva1
+  fewshot_math2: minerva2
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+
+train_defaults:
+  training_mode: full
+  full_finetune: true
+  dtype: bfloat16
+  packing: false
+  cleanup_checkpoints: true
+  per_device_batch_size: 4
+  grad_accum: 4
+  optim: adamw_torch
+  lr: 1.0e-5
+  lr_scheduler: cosine
+  warmup_ratio: 0.03
+  max_seq_len: 1024
+  gradient_checkpointing: true
+  save_steps: 100
+  save_total_limit: 1
+
+jobs:
+  # Existing WC pools and SFT set (all DONE in the bucket; skipped on run).
+  pilot_wc100:
+    stage: sample
+    model: wc
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 42
+    seed: 2
+    limit: 100
+  e4_wc_p101_250:
+    stage: sample
+    model: wc
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 29
+    seed: 2
+    offset: 100
+    limit: 150
+  e4_wc_p251_500:
+    stage: sample
+    model: wc
+    problems: data/pilot500.jsonl
+    prompt: fewshot_math
+    n: 29
+    seed: 2
+    offset: 250
+    limit: 250
+  e6_wc_p501_1000:
+    stage: sample
+    model: wc
+    problems: data/pilot1000.jsonl
+    prompt: fewshot_math
+    n: 29
+    seed: 2
+    offset: 500
+    limit: 500
+  e6_sft_wc_1000:
+    stage: build_sft
+    pools: [pilot_wc100, e4_wc_p101_250, e4_wc_p251_500, e6_wc_p501_1000]
+    max_sample_idx: 29
+    problem_limit: 1000
+    dedup: false
+
+  # 12.A1: BF16 full fine-tune baseline (exact Exp 6-9 recipe, 300 steps)
+  e12_tr_bf16_full:
+    stage: train
+    model: t_small
+    data: e6_sft_wc_1000
+    seed: 0
+    max_steps: 300
+    training_mode: full
+    full_finetune: true
+    optim: adamw_torch
+    lr: 1.0e-5
+  e12_eval_bf16_full_fs:
+    stage: sample
+    model: e12_tr_bf16_full/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+
+  # 12.A2: QLoRA (4-bit NF4 + LoRA r=16 + paged_adamw_8bit, merged into BF16 base at save)
+  e12_tr_qlora_nf4:
+    stage: train
+    model: t_small
+    data: e6_sft_wc_1000
+    seed: 0
+    max_steps: 300
+    training_mode: qlora
+    full_finetune: false
+    lora_r: 16
+    lora_alpha: 32
+    lora_dropout: 0.05
+    lora_target_modules: all-linear
+    merge_adapter: true
+    optim: paged_adamw_8bit
+    lr: 1.0e-4
+  e12_eval_qlora_nf4_fs:
+    stage: sample
+    model: e12_tr_qlora_nf4/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+
+  # 12.A3: BF16 LoRA (isolates LoRA from NF4 dequantization overhead; merged at save)
+  e12_tr_lora_bf16:
+    stage: train
+    model: t_small
+    data: e6_sft_wc_1000
+    seed: 0
+    max_steps: 300
+    training_mode: lora
+    full_finetune: false
+    lora_r: 16
+    lora_alpha: 32
+    lora_dropout: 0.05
+    lora_target_modules: all-linear
+    merge_adapter: true
+    optim: adamw_torch
+    lr: 1.0e-4
+  e12_eval_lora_bf16_fs:
+    stage: sample
+    model: e12_tr_lora_bf16/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+
+  # 12.A4: 8-bit AdamW full fine-tune (same lr=1e-5, 100% trainable params)
+  e12_tr_adamw8bit:
+    stage: train
+    model: t_small
+    data: e6_sft_wc_1000
+    seed: 0
+    max_steps: 300
+    training_mode: full
+    full_finetune: true
+    optim: adamw_bnb_8bit
+    lr: 1.0e-5
+  e12_eval_adamw8bit_fs:
+    stage: sample
+    model: e12_tr_adamw8bit/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+
+  # 12.A5: Sequence packing + fused AdamW (token-matched ~960k tokens = 60 steps x 16 x 1024)
+  e12_tr_packed_fused:
+    stage: train
+    model: t_small
+    data: e6_sft_wc_1000
+    seed: 0
+    max_steps: 60
+    training_mode: full
+    full_finetune: true
+    packing: true
+    optim: adamw_torch_fused
+    lr: 1.0e-5
+    save_steps: 30
+  e12_eval_packed_fused_fs:
+    stage: sample
+    model: e12_tr_packed_fused/final
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
