@@ -189,6 +189,7 @@ def test_run_variants_end_to_end_with_fake_server(tmp_path, monkeypatch):
 
     monkeypatch.setattr(V, "Server", lambda *a, **k: _with_port(FakeServer(*a, **k), port))
     monkeypatch.setattr(V, "ensure_gpu_free", lambda *a, **k: 0)
+    monkeypatch.setattr(V, "gpu_used_mib", lambda: 1234)
     monkeypatch.setattr(V, "setup_image", lambda e: None)
     monkeypatch.setattr(V, "engine_version", lambda e: "fake")
     bench = [{"id": f"p{i}", "problem": f"q{i}", "answer": "2", "level": "Level 1"} for i in range(8)]
@@ -231,3 +232,308 @@ def test_run_variants_end_to_end_with_fake_server(tmp_path, monkeypatch):
 def _with_port(srv, port):
     srv.port, srv.base_url = port, f"http://127.0.0.1:{port}"
     return srv
+
+
+# ---- Experiment 10: dtype, quantized checkpoints, production sweep with level selection -------------------------
+
+def test_dtype_and_model_path_in_server_command():
+    log = Path("/tmp/x.log")
+    c = Server("vllm", "m", log).command()
+    assert c[c.index("--dtype") + 1] == "bfloat16"
+    c = Server("vllm", "/ckpt/int4", log, dtype="float16", max_num_seqs=512, max_num_batched_tokens=0).command()
+    assert c[2] == "/ckpt/int4" and c[c.index("--dtype") + 1] == "float16" and "--quantization" not in c
+
+
+def _sw(level, v, **kw):
+    return {"in_flight": level, "steady_output_tokens_per_s": v, **kw}
+
+
+def test_sweep_next_stops_after_two_small_gains_or_a_failure():
+    L = [16, 32, 64, 128, 256, 512]
+    assert V.sweep_next(L, []) == (16, "")
+    assert V.sweep_next(L, [_sw(16, 100), _sw(32, 150)]) == (64, "")
+    # one small gain is not enough
+    assert V.sweep_next(L, [_sw(16, 100), _sw(32, 150), _sw(64, 152), _sw(128, 200)])[0] == 256
+    # two consecutive gains under 5%: stop, levels above are not run
+    nxt, why = V.sweep_next(L, [_sw(16, 100), _sw(32, 150), _sw(64, 152), _sw(128, 153)])
+    assert nxt is None and "two consecutive" in why
+    # a level with failed requests ends the climb
+    nxt, why = V.sweep_next(L, [_sw(16, 100), _sw(32, 150, hard_failed_requests=3)])
+    assert nxt is None and "failed at 32" in why
+    assert V.sweep_next([16, 32], [_sw(16, 100), _sw(32, 200)]) == (None, "all levels run")
+
+
+def test_select_level_is_lowest_within_five_percent_of_best_without_failures():
+    rows = [_sw(16, 100), _sw(32, 150), _sw(64, 152), _sw(128, 153)]
+    assert V.select_level(rows) == 32  # 150 >= 0.95 * 153
+    rows = [_sw(16, 100), _sw(32, 150), _sw(64, 200, hard_failed_requests=1)]
+    assert V.select_level(rows) == 32  # the failed level is not eligible, even though it is fastest
+    assert V.select_level([_sw(16, 100, sweep_failed=True)]) is None
+    assert V.select_level([_sw(16, 100), _sw(32, 96)]) == 16
+
+
+def test_hard_failures_separates_cap_cutoffs_from_errors():
+    res = [{"ok": True}, {"ok": False, "error": "deadline"}, {"ok": False, "error": "HTTP 500"}, {"ok": False, "error": "deadline"}]
+    assert V.hard_failures(res) == (1, 2)
+
+
+def test_ensure_model_dir_and_checkpoint_hash(tmp_path):
+    class St:
+        def __init__(self):
+            self.pulls = 0
+
+        def local_path(self, rel):
+            return tmp_path / rel
+
+        def pull(self, rel):
+            self.pulls += 1
+            d = tmp_path / rel
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "w.safetensors").write_bytes(b"abc")
+            (d / "config.json").write_text("{}")
+
+    st = St()
+    d = V.ensure_model_dir(st, "runs/q/model")
+    V.ensure_model_dir(st, "runs/q/model")
+    assert st.pulls == 1 and (d / ".pull_complete").exists()
+    h = V.hash_checkpoint(d)
+    assert len(h) == 64 and h == V.hash_checkpoint(d)
+    (d / "w.safetensors").write_bytes(b"abd")
+    assert V.hash_checkpoint(d) != h
+
+
+def test_run_variants_prod_sweep_selects_level_and_runs_production_there(tmp_path, monkeypatch):
+    """prod_sweep climbs, stops by rule, then production and greedy run at the chosen level on the same server."""
+    async def handler(request):
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        await resp.write(b'data: {"choices":[{"text":"The final answer is $2$. I hope it is correct."}]}\n\n')
+        await resp.write(b'data: {"choices":[{"text":"","finish_reason":"stop"}],"usage":{"completion_tokens":12,"prompt_tokens":5}}\n\n')
+        await resp.write(b"data: [DONE]\n\n")
+        return resp
+
+    starts = []
+
+    class FakeServer(Server):
+        def start(self):
+            starts.append((self.model, self.dtype))
+            return 0.1
+
+        def stop(self):
+            pass
+
+        def log_facts(self):
+            return {"weights_gb": 1.0, "kv_cache_gb": 2.0}
+
+        def spec_counters(self):
+            return None
+
+        def prefix_counters(self):
+            return None
+
+        def counter(self, name):
+            return 0.0
+
+        def alive(self):
+            return True
+
+    port = 18768
+
+    async def serve():
+        app = web.Application()
+        app.router.add_post("/v1/completions", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(serve())
+    import threading
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+
+    speeds = iter([100.0, 150.0, 152.0, 153.0])  # 16, 32, 64, 128: stops after 128; best level 32
+    monkeypatch.setattr(V, "steady_tokens_per_s", lambda res, wall: next(speeds, 90.0))
+    monkeypatch.setattr(V, "Server", lambda *a, **k: _with_port(FakeServer(*a, **k), port))
+    monkeypatch.setattr(V, "ensure_gpu_free", lambda *a, **k: 0)
+    monkeypatch.setattr(V, "gpu_used_mib", lambda: 4321)
+    monkeypatch.setattr(V, "setup_image", lambda e: None)
+    monkeypatch.setattr(V, "engine_version", lambda e: "fake")
+
+    class St(_Storage):
+        def local_path(self, rel):
+            return tmp_path / "store" / rel
+
+        def pull(self, rel):
+            d = tmp_path / "store" / rel
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "w.safetensors").write_bytes(b"4bit")
+
+    bench = [{"id": f"p{i}", "problem": f"q{i}", "answer": "2", "level": "Level 1"} for i in range(8)]
+    job = {"models": {"2b": {"name": "m", "requests_per_problem": 2, "in_flight": 4}},
+           "variants": [
+               {"name": "fp16", "engine": "vllm", "models": ["2b"], "dtype": "float16", "repeats": 2, "greedy_repeats": 2,
+                "modes": ["prod_sweep", "production", "greedy"]},
+               {"name": "int4", "engine": "vllm", "models": ["2b"], "model_path": {"2b": "runs/q/model"},
+                "modes": ["prod_sweep", "production"], "levels": [16]}]}
+    root = tmp_path / "run"
+    results_path, errors_path = root / "results" / "bench.jsonl", root / "errors.jsonl"
+    from scripts.bench.common import prompts_for
+
+    def go():
+        V.run_variants(job, "e10_test", St(), root, bench, ["w"] * 2, prompts_for, errors_path, results_path)
+
+    go()
+    rows = [json.loads(l) for l in results_path.read_text().splitlines()]
+    fp = [r for r in rows if r["variant"] == "fp16"]
+    assert [r["in_flight"] for r in fp if r["mode"] == "prod_sweep"] == [16, 32, 64, 128]
+    prod = [r for r in fp if r["mode"] == "production"]
+    assert sorted((r["in_flight"], r["repeat"]) for r in prod) == [(32, 0), (32, 1)]
+    assert sorted((r["in_flight"], r["repeat"]) for r in fp if r["mode"] == "greedy") == [(32, 0), (32, 1)]
+    assert prod[0]["n_requests"] == 16 and prod[0]["dtype"] == "float16" and prod[0]["gpu_used_mib_after_load"] == 4321
+    sw = [r for r in fp if r["mode"] == "prod_sweep"]
+    assert [r["n_requests"] for r in sw] == [256, 256, 256, 512]  # max(256, 4 x level)
+    assert sw[0]["accuracy"] == 100.0 and sw[0]["hard_failed_requests"] == 0 and sw[0]["preemptions"] == 0.0
+    assert [s for s in starts if s[1] == "float16"] == [("m", "float16")]  # one server for sweep + production + greedy
+    q = [r for r in rows if r["variant"] == "int4"]
+    assert q and q[0]["model_path"] == "runs/q/model" and len(q[0]["checkpoint_sha256"]) == 64
+    assert any(s[0].endswith("runs/q/model") for s in starts)
+    n_before = len(rows)
+    go()  # rerun: nothing is repeated and no server starts
+    assert len(results_path.read_text().splitlines()) == n_before and len(starts) == 2
+    loop.call_soon_threadsafe(loop.stop)
+
+
+def test_max_num_seqs_ladder_caps_the_level_grid(tmp_path, monkeypatch):
+    """A server that will not start at 512 sequences is retried lower; levels above the value that worked are not run."""
+    async def handler(request):
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        await resp.write(b'data: {"choices":[{"text":"The final answer is $2$. I hope it is correct."}]}\n\n')
+        await resp.write(b'data: {"choices":[{"text":"","finish_reason":"stop"}],"usage":{"completion_tokens":12,"prompt_tokens":5}}\n\n')
+        await resp.write(b"data: [DONE]\n\n")
+        return resp
+
+    starts = []
+
+    class FakeServer(Server):
+        def start(self):
+            starts.append((self.max_num_seqs, self.max_num_batched_tokens))
+            if self.max_num_seqs > 100:
+                raise RuntimeError("max_num_seqs exceeds available Mamba cache blocks")
+            return 0.1
+
+        def stop(self):
+            pass
+
+        def log_facts(self):
+            return {}
+
+        def spec_counters(self):
+            return None
+
+        def prefix_counters(self):
+            return None
+
+        def counter(self, name):
+            return 0.0
+
+        def alive(self):
+            return True
+
+    port = 18769
+
+    async def serve():
+        app = web.Application()
+        app.router.add_post("/v1/completions", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(serve())
+    import threading
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    speeds = iter([100.0, 150.0, 200.0, 300.0, 400.0, 500.0])
+    monkeypatch.setattr(V, "steady_tokens_per_s", lambda res, wall: next(speeds, 400.0))
+    monkeypatch.setattr(V, "Server", lambda *a, **k: _with_port(FakeServer(*a, **k), port))
+    monkeypatch.setattr(V, "ensure_gpu_free", lambda *a, **k: 0)
+    monkeypatch.setattr(V, "gpu_used_mib", lambda: 1)
+    monkeypatch.setattr(V, "setup_image", lambda e: None)
+    monkeypatch.setattr(V, "engine_version", lambda e: "fake")
+    bench = [{"id": f"p{i}", "problem": f"q{i}", "answer": "2", "level": "Level 1"} for i in range(4)]
+    job = {"models": {"9b": {"name": "m", "requests_per_problem": 2, "in_flight": 4}},
+           "variants": [{"name": "bf16", "engine": "vllm", "repeats": 1, "greedy_repeats": 1,
+                         "max_num_seqs_try": {"9b": [512, 256, 64, 32]}, "max_num_batched_tokens": {"9b": 2048},
+                         "modes": ["prod_sweep", "production", "greedy"]}]}
+    root = tmp_path / "run"
+    results_path, errors_path = root / "results" / "bench.jsonl", root / "errors.jsonl"
+    from scripts.bench.common import prompts_for
+
+    def go():
+        V.run_variants(job, "e10_test", _Storage(), root, bench, ["w"] * 2, prompts_for, errors_path, results_path)
+
+    go()
+    rows = [json.loads(l) for l in results_path.read_text().splitlines()]
+    assert starts == [(512, 2048), (256, 2048), (64, 2048)]
+    assert [r["in_flight"] for r in rows if r["mode"] == "prod_sweep"] == [16, 32, 64]  # 128+ do not fit under 64
+    assert {r["max_num_seqs"] for r in rows} == {64} and rows[0]["max_num_seqs_tried"] == [512, 256, 64, 32]
+    assert rows[0]["max_num_batched_tokens"] == 2048
+    assert [r["in_flight"] for r in rows if r["mode"] == "production"] == [64]  # best level, within the cap
+    errs = [json.loads(l)["error"] for l in errors_path.read_text().splitlines()]
+    assert sum("max_num_seqs=512" in e for e in errs) == 1 and sum("max_num_seqs=256" in e for e in errs) == 1
+    n = len(starts)
+    go()  # restart: finished cells skipped, no server start
+    assert len(starts) == n
+    loop.call_soon_threadsafe(loop.stop)
+
+
+def test_strip_visual_removes_vision_tensors_and_keeps_the_rest(tmp_path):
+    import struct
+
+    def write(path, tensors):
+        header, blob, pos = {}, b"", 0
+        for name, data in tensors.items():
+            header[name] = {"dtype": "U8", "shape": [len(data)], "data_offsets": [pos, pos + len(data)]}
+            blob += data
+            pos += len(data)
+        h = json.dumps({"__metadata__": {"format": "pt"}, **header}).encode()
+        h += b" " * (-len(h) % 8)
+        path.write_bytes(struct.pack("<Q", len(h)) + h + blob)
+
+    def read(path):
+        raw = path.read_bytes()
+        n = struct.unpack("<Q", raw[:8])[0]
+        h = json.loads(raw[8:8 + n])
+        h.pop("__metadata__")
+        return {k: raw[8 + n + v["data_offsets"][0]: 8 + n + v["data_offsets"][1]] for k, v in h.items()}
+
+    from scripts.strip_visual import strip_visual
+    t = {"model.visual.blocks.0.w": b"VVVV", "model.language_model.layers.0.w": b"abcdef", "visual.merger.w": b"MM",
+         "lm_head.weight": b"xyz"}
+    write(tmp_path / "a.safetensors", t)
+    write(tmp_path / "b.safetensors", {"model.language_model.layers.1.w": b"12"})
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {k: "a.safetensors" for k in t}}))
+    out = strip_visual(tmp_path)
+    assert out["removed_tensors"] == 2 and out["shards"] == {"a.safetensors": 2}
+    assert read(tmp_path / "a.safetensors") == {"model.language_model.layers.0.w": b"abcdef", "lm_head.weight": b"xyz"}
+    assert read(tmp_path / "b.safetensors") == {"model.language_model.layers.1.w": b"12"}  # untouched shard
+    assert set(json.loads((tmp_path / "model.safetensors.index.json").read_text())["weight_map"]) == {"model.language_model.layers.0.w", "lm_head.weight"}
+
+
+def test_server_stop_without_docker(monkeypatch):
+    import subprocess as sp
+    real = sp.run
+
+    def fake_run(cmd, *a, **k):
+        if cmd[0] == "docker":
+            raise FileNotFoundError("docker")
+        if cmd[0] == "nvidia-smi":
+            class R:
+                stdout = ""
+            return R()
+        return real(cmd, *a, **k)
+
+    from scripts.bench import servers as SV
+    monkeypatch.setattr(SV.subprocess, "run", fake_run)
+    monkeypatch.setattr(SV.time, "sleep", lambda s: None)
+    SV.Server("vllm", "m", Path("/tmp/x.log")).stop()  # must not raise

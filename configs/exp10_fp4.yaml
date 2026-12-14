@@ -1,0 +1,67 @@
+# Experiment 10 optional FP4 trial: weight-only NVFP4 (round-to-nearest, no calibration) of the 2B, then a 16-problem serve check.
+# Experiment 10: number formats (BF16, FP16, FP8, INT4) and generation speed, each at its best in-flight level.
+# Spec: user/experiments/exp-10_quantization-speed.html. Jobs run in file order, one process per job.
+# New jobs (e10_*); earlier outputs are never written. configs/exp10_smoke.yaml holds the quantization of the 2B
+# plus a 16-problem harness check; its DONE markers are reused here.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  fewshot_math1: minerva1
+  fewshot_math2: minerva2
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+  t_mid: Qwen/Qwen3.5-4B-Base
+  student_old: Qwen/Qwen3-1.7B-Base
+  student_tiny: Qwen/Qwen3-0.6B-Base
+
+flop_params_billion:
+  wc: 1.88
+  se: 7.94
+  t_small: 0.75
+  t_mid: 4.21
+
+# One quantization recipe for both models (shared ignore list; a layer type that fails is added here for both)
+quant_ignore: &quant_ignore ["lm_head", "re:.*visual.*", "re:.*mtp.*"]
+
+variants: &fp4
+  - {name: fp4, format: nvfp4_w4a16, engine: vllm, weight_bits: 4, repeats: 1, greedy_repeats: 1, max_num_seqs: 512, max_num_batched_tokens: 0,
+     levels: [16, 64], level_cap_s: 240, model_path: {2b: runs/e10_quant_wc_fp4/model}, modes: [prod_sweep, production, greedy]}
+
+jobs:
+  e10_quant_wc_fp4:
+    stage: quantize
+    model: wc
+    method: rtn
+    scheme: NVFP4A16
+    time_cap_s: 1200
+    ignore: *quant_ignore
+
+  e10_smoke_fp4:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    limit_problems: 16
+    budget_s: 1800
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 64}
+    variants: *fp4

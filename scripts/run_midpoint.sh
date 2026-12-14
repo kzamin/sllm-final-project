@@ -64,6 +64,10 @@ while IFS=$'\t' read -r stage job; do
     bench)
       "$SAMPLE_PY" -m scripts.bench.run --config "$CFG" --job "$job"
       ;;
+    quantize)
+      # llm-compressor may need its own venv (SLLM_QUANT_PYTHON) if it would change the pinned vLLM stack
+      "${SLLM_QUANT_PYTHON:-$SAMPLE_PY}" -m scripts.quantize_w4a16 --config "$CFG" --job "$job"
+      ;;
     fpr)
       "$SAMPLE_PY" -m sllm.fpr --config "$CFG" --job "$job"
       ;;

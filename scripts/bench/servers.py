@@ -37,8 +37,10 @@ class Server:
     def __init__(self, engine: str, model: str, log_path: Path, max_num_seqs: int | None = None,
                  mem_fraction: float = 0.92, setup_timeout: int = 1800, extra_args: list[str] | None = None,
                  speculative_config: dict | None = None, quantization: str | None = None,
-                 max_num_batched_tokens: int | None = None, llm_api_options: dict | None = None) -> None:
+                 max_num_batched_tokens: int | None = None, llm_api_options: dict | None = None,
+                 dtype: str = "bfloat16") -> None:
         self.engine, self.model, self.log_path = engine, model, log_path
+        self.dtype = dtype
         self.max_num_seqs, self.mem_fraction, self.setup_timeout = max_num_seqs, mem_fraction, setup_timeout
         self.extra_args = [str(a) for a in (extra_args or [])]
         self.speculative_config, self.quantization = speculative_config, quantization
@@ -54,7 +56,7 @@ class Server:
     def command(self) -> list[str]:
         m = self.model
         if self.engine == "vllm":
-            cmd = [VLLM_BIN, "serve", m, "--port", str(self.port), "--dtype", "bfloat16",
+            cmd = [VLLM_BIN, "serve", m, "--port", str(self.port), "--dtype", self.dtype,
                    "--max-model-len", "4096", "--gpu-memory-utilization", str(self.mem_fraction),
                    "--enable-prefix-caching", "--limit-mm-per-prompt", '{"image":0,"video":0}',
                    "--language-model-only"]
@@ -164,7 +166,10 @@ class Server:
 
     def stop(self) -> None:
         for name in DOCKER_NAME.values():  # a docker client being killed does not stop its container
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+            try:
+                subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+            except FileNotFoundError:  # a VM without docker (the Spot VM): nothing to remove
+                break
         if self.proc and self.proc.poll() is None:
             try:
                 os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
@@ -204,6 +209,17 @@ class Server:
                 except json.JSONDecodeError:
                     return {"raw": text[:4000]}
         return None
+
+    def counter(self, name: str) -> float | None:
+        """A cumulative vLLM counter from /metrics (e.g. ``num_preemptions``); None if the server does not report it."""
+        if self.engine != "vllm":
+            return None
+        text = self.metrics_text()
+        m = re.search(rf"^vllm:{name}(?:_total)?(?:{{[^}}]*}})?\s+([0-9.e+]+)\s*$", text, re.M)
+        return float(m.group(1)) if m else None
+
+    def alive(self) -> bool:
+        return bool(self.proc and self.proc.poll() is None and get(f"{self.base_url}/v1/models", 5))
 
     def spec_counters(self) -> dict[str, float] | None:
         """vLLM speculative-decoding counters (cumulative). Names matched loosely: they differ by version."""

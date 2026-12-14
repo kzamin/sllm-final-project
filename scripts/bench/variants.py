@@ -22,11 +22,22 @@ Variant keys (all optional except name and engine):
     sweep             in-flight values for the fixed-length sweep
     deadline_s        per-cell wall limit (unfinished requests are dropped and counted)
     group             variants of one group are attempts: after one serves, the rest are skipped
+    format            label of the number format in result rows (default: the variant name)
+    dtype             vLLM --dtype (default bfloat16); "float16" for the FP16 variant (Experiment 10)
+    model_path        {"2b": "runs/<job>/model", ...}: serve this checkpoint from the bucket instead of the Hugging
+                      Face name (INT4, Experiment 10). Its sha256 is recorded in every row.
+    max_num_seqs_try  descending list of --max-num-seqs values (int list or by model): the first that starts the server
+                      is used. "levels" above the value that started are not run (they do not fit).
+    levels            in-flight levels for the "prod_sweep" mode (default 16..512). prod_sweep sweeps the production
+                      workload (max(256, 4 x level) requests, level_cap_s per level), stops climbing and picks the best
+                      level by rule (see sweep_next / select_level); production and greedy then run at that level on
+                      the same server.
     restore_stop      append the stop string when an engine trims it
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import subprocess
@@ -43,6 +54,8 @@ from scripts.bench.servers import (SGLANG_IMAGE, TRTLLM_IMAGE, Server, docker_fl
 from sllm.data import dumps_jsonl
 
 GREEDY = {"temperature": 0.0, "max_tokens": 1024}
+SWEEP_LEVELS = [16, 32, 64, 128, 256, 512]
+MIN_GAIN = 0.05  # Experiment 10 rules: a level helps if it adds 5%; within 5% of the best counts as tied
 IMAGES = {"sglang_docker": SGLANG_IMAGE, "trtllm": TRTLLM_IMAGE}
 
 
@@ -77,6 +90,68 @@ def setup_image(engine: str) -> None:
     rc = subprocess.run(["bash", "scripts/bench/setup_engines.sh", {"sglang_docker": "sglang_docker", "trtllm": "trtllm"}[engine]]).returncode
     if rc != 0:
         raise RuntimeError(f"image setup for {engine} failed with exit {rc}")
+
+
+def sweep_next(levels: list[int], rows: list[dict], min_gain: float = MIN_GAIN) -> tuple[int | None, str]:
+    """The next level to run in a production sweep, or None with the reason the climb ended.
+
+    Stops once two consecutive levels each gain less than ``min_gain`` over the level before, or at a level with
+    failed requests or a dead server. ``rows`` are the finished prod_sweep rows of one (model, format).
+    """
+    by = {r["in_flight"]: r for r in rows}
+    prev, small = None, 0
+    for lv in levels:
+        r = by.get(lv)
+        if r is None:
+            return lv, ""
+        if r.get("sweep_failed") or r.get("hard_failed_requests"):
+            return None, f"failed at {lv}"
+        v = r.get("steady_output_tokens_per_s") or 0.0
+        if prev is not None:
+            gain = v / prev - 1 if prev > 0 else 1.0
+            small = small + 1 if gain < min_gain else 0
+            if small >= 2:
+                return None, f"two consecutive levels gained under {min_gain:.0%} (at {lv})"
+        prev = v
+    return None, "all levels run"
+
+
+def select_level(rows: list[dict], tol: float = MIN_GAIN) -> int | None:
+    """Lowest level whose steady tokens/s is within ``tol`` of the highest seen, among levels with no failures."""
+    ok = [r for r in rows if not r.get("sweep_failed") and not r.get("hard_failed_requests")
+          and r.get("steady_output_tokens_per_s")]
+    if not ok:
+        return None
+    top = max(r["steady_output_tokens_per_s"] for r in ok)
+    return min(r["in_flight"] for r in ok if r["steady_output_tokens_per_s"] >= (1 - tol) * top)
+
+
+def ensure_model_dir(storage, rel: str) -> Path:
+    """Local copy of a checkpoint folder in the bucket; a half-finished pull is redone (marker file)."""
+    path = storage.local_path(rel)
+    marker = path / ".pull_complete"
+    if not marker.exists():
+        storage.pull(rel)
+        marker.write_text("ok\n")
+    return path
+
+
+def hash_checkpoint(path: Path) -> str:
+    """sha256 over the file names and contents of a checkpoint folder (weights, config, recipe)."""
+    h = hashlib.sha256()
+    for f in sorted(p for p in Path(path).rglob("*") if p.is_file() and not p.name.startswith(".")):
+        h.update(str(f.relative_to(path)).encode())
+        with open(f, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 24), b""):
+                h.update(block)
+    return h.hexdigest()
+
+
+def hard_failures(results: list[dict]) -> tuple[int, int]:
+    """(failed requests that are not cap cut-offs, requests dropped at the wall-clock cap)."""
+    bad = [r for r in results if not r.get("ok")]
+    dropped = sum(r.get("error") == "deadline" for r in bad)
+    return len(bad) - dropped, dropped
 
 
 def cuda_smoke(root: Path, storage, job_name: str) -> dict:
@@ -152,14 +227,41 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
             flight = int(pick(variant, "in_flight", mkey, mcfg["in_flight"]))
             reps = int(variant.get("repeats", 1))
             modes = variant.get("modes", ["production", "greedy"])
-            plan = []
-            if "production" in modes:
-                plan += [("production", flight, r) for r in range(reps)]
-            if "greedy" in modes:
-                plan += [("greedy", flight, r) for r in range(int(variant.get("greedy_repeats", 1)))]
-            if "sweep" in modes:
-                plan += [("sweep", int(f), 0) for f in variant.get("sweep", mcfg.get("sweep", [1, 4, 16]))]
-            plan = [(m, f, r) for (m, f, r) in plan if not done({**key0, "engine": engine, "mode": m, "in_flight": f, "repeat": r})]
+            levels = [int(x) for x in pick(variant, "levels", mkey, SWEEP_LEVELS)]
+            prod_sweep = "prod_sweep" in modes
+            used_mns: list[int | None] = [None]  # max-num-seqs the server actually started with
+
+            def sweep_rows() -> list[dict]:
+                return [r for r in read_results(results_path)
+                        if r.get("variant") == variant["name"] and r.get("model") == mkey
+                        and r.get("engine") == engine and r.get("mode") == "prod_sweep"]
+
+            def make_plan() -> list[tuple[str, int, int]]:
+                """Cells still to run. With prod_sweep, production and greedy wait for the chosen level."""
+                fl = flight
+                plan = []
+                if prod_sweep:
+                    if used_mns[0] is None:  # after a restart, the value an earlier server start settled on
+                        prev = [r.get("max_num_seqs") for r in sweep_rows() if r.get("max_num_seqs")]
+                        used_mns[0] = prev[-1] if prev else None
+                    lv = [x for x in levels if used_mns[0] is None or x <= used_mns[0]]
+                    nxt, _why = sweep_next(lv, sweep_rows())
+                    if nxt is not None:
+                        plan.append(("prod_sweep", nxt, 0))
+                        return plan
+                    fl = select_level(sweep_rows())
+                    if fl is None:
+                        return []
+                if "production" in modes:
+                    plan += [("production", fl, r) for r in range(reps)]
+                if "greedy" in modes:
+                    plan += [("greedy", fl, r) for r in range(int(variant.get("greedy_repeats", 1)))]
+                if "sweep" in modes:
+                    plan += [("sweep", int(f), 0) for f in variant.get("sweep", mcfg.get("sweep", [1, 4, 16]))]
+                return [(m, f, r) for (m, f, r) in plan
+                        if not done({**key0, "engine": engine, "mode": m, "in_flight": f, "repeat": r})]
+
+            plan = make_plan()
             if not plan:
                 if variant.get("group") and done({**key0, "engine": engine, "mode": "production"}):
                     group_ok.add((variant["group"], mkey))
@@ -179,66 +281,99 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                     if bad:
                         err(variant, mkey, f"skipped: this SGLang image does not list flags {bad}", skipped=True)
                         continue
+                # Experiment 10: a quantized checkpoint from the bucket replaces the Hugging Face name
+                bucket_path = pick(variant, "model_path", mkey, None)
+                served, ckpt_hash = model, None
+                if bucket_path:
+                    served = str(ensure_model_dir(storage, bucket_path))
+                    ckpt_hash = hash_checkpoint(Path(served))
                 used_before = ensure_gpu_free()
                 spec = dict(variant["speculative_config"]) if variant.get("speculative_config") else None
                 methods = [spec["method"], *variant.get("method_fallbacks", [])] if spec else [None]
                 last_exc = None
+                tries = pick(variant, "max_num_seqs_try", mkey, None)
+                cands = [int(x) for x in tries] if tries else [pick(variant, "max_num_seqs", mkey, mcfg.get("max_num_seqs"))]
                 for method in methods:
                     if spec:
                         spec["method"] = method
-                    srv = Server(engine, model, root / "server_logs" / f"{variant['name']}_{mkey}.log",
-                                 max_num_seqs=pick(variant, "max_num_seqs", mkey, mcfg.get("max_num_seqs")) if engine == "vllm" else None,
-                                 mem_fraction=float(pick(variant, "mem_fraction", mkey, 0.92)),
-                                 setup_timeout=int(variant.get("setup_timeout_s", 1800)),
-                                 extra_args=list(extra_args), speculative_config=spec,
-                                 quantization=variant.get("quantization"),
-                                 max_num_batched_tokens=variant.get("max_num_batched_tokens"),
-                                 llm_api_options=variant.get("llm_api_options"))
-                    srv.stop()
-                    try:
-                        load = srv.start()
-                        last_exc = None
-                        break
-                    except Exception as exc:  # next method name, if any
-                        last_exc = exc
-                        err(variant, mkey, f"start failed with method={method}: {exc!r}", log_tail=tail(srv.log_path))
+                    for mns in cands:
+                        srv = Server(engine, served, root / "server_logs" / f"{variant['name']}_{mkey}.log",
+                                     max_num_seqs=mns if engine == "vllm" else None,
+                                     mem_fraction=float(pick(variant, "mem_fraction", mkey, 0.92)),
+                                     setup_timeout=int(variant.get("setup_timeout_s", 1800)),
+                                     extra_args=list(extra_args), speculative_config=spec,
+                                     quantization=variant.get("quantization"),
+                                     max_num_batched_tokens=pick(variant, "max_num_batched_tokens", mkey, None),
+                                     llm_api_options=variant.get("llm_api_options"),
+                                     dtype=variant.get("dtype", "bfloat16"))
                         srv.stop()
+                        try:
+                            load = srv.start()
+                            last_exc = None
+                            used_mns[0] = mns
+                            break
+                        except Exception as exc:  # next max-num-seqs or method name, if any
+                            last_exc = exc
+                            err(variant, mkey, f"start failed with method={method} max_num_seqs={mns}: {exc!r}", log_tail=tail(srv.log_path))
+                            srv.stop()
+                            if len(cands) > 1:  # keep the log of each failed attempt
+                                try:
+                                    srv.log_path.replace(srv.log_path.with_name(f"{srv.log_path.stem}_mns{mns}_failed.log"))
+                                except Exception:
+                                    pass
+                    if last_exc is None:
+                        break
                 if last_exc is not None:
                     raise last_exc
                 facts = srv.log_facts()
+                after_load_mib = gpu_used_mib()
                 restore = STOP[0] if variant.get("restore_stop") else None
-                asyncio.run(run_requests(srv.base_url, model, warm, 8, PROD, srv.extra_body(False)))
-                for mode, fl, rep in plan:
-                    params = {"production": PROD, "greedy": GREEDY, "sweep": SWEEP}[mode]
+                asyncio.run(run_requests(srv.base_url, served, warm, 8, PROD, srv.extra_body(False)))
+
+                def run_cell(mode: str, fl: int, rep: int) -> dict:
+                    params = {"production": PROD, "greedy": GREEDY, "sweep": SWEEP, "prod_sweep": PROD}[mode]
+                    deadline = variant.get("deadline_s", job.get("deadline_s"))
                     if mode == "sweep":  # requests at least 4x in flight, so the middle of the cell is steady
                         n_req = max(8, 4 * fl)
                         ps, gs = [prompts[i % len(prompts)] for i in range(n_req)], None
+                    elif mode == "prod_sweep":  # production workload, max(256, 4 x level) requests, capped wall time
+                        n_req = max(256, 4 * fl)
+                        ps, gs = [prompts[i % len(prompts)] for i in range(n_req)], [golds[i % len(golds)] for i in range(n_req)]
+                        deadline = variant.get("level_cap_s", 480)
                     elif mode == "greedy":
                         ps, gs = prompts, golds
                     else:
                         ps, gs = prod_prompts, prod_golds
-                    spec0, pre0 = srv.spec_counters(), srv.prefix_counters()
+                    spec0, pre0, hit0 = srv.spec_counters(), srv.prefix_counters(), srv.counter("num_preemptions")
                     with GpuMonitor() as mon:
                         res, wall = asyncio.run(run_requests(
-                            srv.base_url, model, ps, fl, params, srv.extra_body(mode == "sweep"),
-                            seed_offset=100000 * rep, restore_stop=restore,
-                            deadline_s=variant.get("deadline_s", job.get("deadline_s"))))
-                    spec1, pre1 = srv.spec_counters(), srv.prefix_counters()
+                            srv.base_url, served, ps, fl, params, srv.extra_body(mode == "sweep"),
+                            seed_offset=100000 * rep, restore_stop=restore, deadline_s=deadline))
+                    spec1, pre1, hit1 = srv.spec_counters(), srv.prefix_counters(), srv.counter("num_preemptions")
                     hit = None
                     if pre0 and pre1 and pre1[1] > pre0[1]:
                         hit = (pre1[0] - pre0[0]) / (pre1[1] - pre0[1])
                     cell = {**key0, "engine": engine, "model_name": model, "gpu": "NVIDIA L4", "mode": mode,
                             "in_flight": fl, "repeat": rep, "engine_version": engine_version(engine),
                             "flags": srv.flags, "load_seconds": load, "prefix_cache_hit_rate": hit,
-                            "gpu_used_mib_before": used_before, **facts}
+                            "gpu_used_mib_before": used_before, "gpu_used_mib_after_load": after_load_mib,
+                            "dtype": variant.get("dtype", "bfloat16"), "model_path": bucket_path,
+                            "max_num_seqs": used_mns[0], "max_num_batched_tokens": pick(variant, "max_num_batched_tokens", mkey, None),
+                            "max_num_seqs_tried": cands,
+                            "checkpoint_sha256": ckpt_hash, **facts}
                     row = summarise(cell, res, gs or [None] * len(res), wall, mon, mode != "sweep")
                     row.update(spec_delta(spec0, spec1))
                     row["steady_output_tokens_per_s"] = steady_tokens_per_s(res, wall)
+                    row["hard_failed_requests"], row["deadline_dropped"] = hard_failures(res)
+                    row["preemptions"] = (hit1 - hit0) if hit0 is not None and hit1 is not None else None
+                    if mode == "prod_sweep":
+                        row["sweep_failed"] = bool(row["hard_failed_requests"]) and not srv.alive()
                     if any(r.get("text_raw") is not None for r in res) and gs is not None:  # restored stop strings
                         raw = sum(grade(r.get("text_raw", r["text"]), g) for r, g in zip(res, gs) if r.get("ok") and g is not None)
                         okn = sum(1 for r in res if r.get("ok"))
                         row["accuracy_raw"] = 100 * raw / okn if okn else None
                     row["quantization"] = variant.get("quantization")
+                    row["format"] = variant.get("format", variant["name"])
                     row["weight_bits"] = variant.get("weight_bits")
                     row["spec_method"] = (srv.speculative_config or {}).get("method")
                     row["stop_str_restored"] = sum(bool(r.get("stop_str_restored")) for r in res)
@@ -250,9 +385,17 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                     path.write_text(dumps_jsonl(res), encoding="utf-8")
                     for rel in ("results/bench.jsonl", f"requests/{name}.jsonl"):
                         storage.push(f"runs/{job_name}/{rel}")
-                    if mode == "production" and row["failed_requests"] < row["n_requests"]:
-                        if variant.get("group"):
-                            group_ok.add((variant["group"], mkey))
+                    return row
+
+                while plan:
+                    for mode, fl, rep in plan:
+                        row = run_cell(mode, fl, rep)
+                        if mode == "production" and row["failed_requests"] < row["n_requests"]:
+                            if variant.get("group"):
+                                group_ok.add((variant["group"], mkey))
+                    if not prod_sweep:
+                        break
+                    plan = make_plan()  # after the last sweep level: production and greedy at the chosen level
                 push_logs(variant, mkey, srv)
             except Exception as exc:
                 traceback.print_exc()

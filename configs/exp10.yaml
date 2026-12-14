@@ -1,0 +1,116 @@
+# Experiment 10: number formats (BF16, FP16, FP8, INT4) and generation speed, each at its best in-flight level.
+# Spec: user/experiments/exp-10_quantization-speed.html. Jobs run in file order, one process per job.
+# New jobs (e10_*); earlier outputs are never written. configs/exp10_smoke.yaml holds the quantization of the 2B
+# plus a 16-problem harness check; its DONE markers are reused here.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  fewshot_math1: minerva1
+  fewshot_math2: minerva2
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+  t_mid: Qwen/Qwen3.5-4B-Base
+  student_old: Qwen/Qwen3-1.7B-Base
+  student_tiny: Qwen/Qwen3-0.6B-Base
+
+flop_params_billion:
+  wc: 1.88
+  se: 7.94
+  t_small: 0.75
+  t_mid: 4.21
+
+# One quantization recipe for both models (shared ignore list; a layer type that fails is added here for both)
+quant_ignore: &quant_ignore ["lm_head", "re:.*visual.*", "re:.*mtp.*"]
+
+# One variant list for both models (same formats, same sweep, same selection rule)
+variants: &formats
+  # control. Greedy runs twice to measure BF16's own run-to-run agreement.
+  - {name: bf16, format: bf16, engine: vllm, repeats: 2, greedy_repeats: 2, max_num_seqs: 512, max_num_batched_tokens: 0,
+     modes: [prod_sweep, production, greedy]}
+  - {name: fp8, format: fp8, engine: vllm, quantization: fp8, weight_bits: 8, repeats: 2, max_num_seqs: 512, max_num_batched_tokens: 0,
+     modes: [prod_sweep, production, greedy]}
+  - {name: int4, format: w4a16_gptq, engine: vllm, weight_bits: 4, repeats: 2, max_num_seqs: 512, max_num_batched_tokens: 0,
+     model_path: {2b: runs/e10_quant_wc_int4/model, 9b: runs/e10_quant_se_int4/model}, modes: [prod_sweep, production, greedy]}
+  - {name: fp16, format: fp16, engine: vllm, dtype: float16, repeats: 2, max_num_seqs: 512, max_num_batched_tokens: 0,
+     modes: [prod_sweep, production, greedy]}
+  # optional, last (first to cut): weight-only NVFP4 by round-to-nearest, no calibration; vLLM serves it on the L4 with the Marlin FP4 kernel
+  - {name: fp4, format: nvfp4_w4a16, engine: vllm, weight_bits: 4, repeats: 2, max_num_seqs: 512, max_num_batched_tokens: 0,
+     model_path: {2b: runs/e10_quant_wc_fp4/model, 9b: runs/e10_quant_se_fp4/model}, modes: [prod_sweep, production, greedy]}
+
+jobs:
+  e10_quant_wc_int4: &quant
+    stage: quantize
+    model: wc
+    problems: data/val500.jsonl
+    n_calibration: 256
+    max_seq_len: 2048
+    time_cap_s: 3600
+    ignore: *quant_ignore
+
+  e10_quant_se_int4:
+    <<: *quant
+    model: se
+
+  # optional FP4 checkpoints (data-free, minutes). The 2B one was made in configs/exp10_fp4.yaml (DONE reused).
+  e10_quant_wc_fp4: &quant_fp4
+    stage: quantize
+    model: wc
+    method: rtn
+    scheme: NVFP4A16
+    time_cap_s: 1200
+    ignore: *quant_ignore
+
+  e10_quant_se_fp4:
+    <<: *quant_fp4
+    model: se
+
+  e10_bench_wc:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 20000
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 256}
+    variants: *formats
+
+  # The first 9B attempt (e10_bench_se, same variants, --max-num-seqs 512, default batched tokens) did not start for any
+  # format: BF16/FP16 ran out of memory while profiling, FP8 allowed at most 428 sequences (Mamba state cache), and the
+  # INT4/FP4 checkpoints still held the vision tower. Its DONE marker and errors stay in the bucket; this job replaces it:
+  # per-format --max-num-seqs (first value that starts; the in-flight grid stops there) and --max-num-batched-tokens 2048.
+  e10_bench_se_b:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 30000
+    models:
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 4, in_flight: 32}
+    variants:
+      - {name: bf16, format: bf16, engine: vllm, repeats: 2, greedy_repeats: 2, max_num_seqs_try: [128, 96, 64, 32],
+         max_num_batched_tokens: 2048, modes: [prod_sweep, production, greedy]}
+      - {name: fp8, format: fp8, engine: vllm, quantization: fp8, weight_bits: 8, repeats: 2, max_num_seqs_try: [512, 256],
+         max_num_batched_tokens: 2048, modes: [prod_sweep, production, greedy]}
+      - {name: int4, format: w4a16_gptq, engine: vllm, weight_bits: 4, repeats: 2, max_num_seqs_try: [512, 256],
+         max_num_batched_tokens: 2048, model_path: {9b: runs/e10_quant_se_int4/model}, modes: [prod_sweep, production, greedy]}
+      - {name: fp16, format: fp16, engine: vllm, dtype: float16, repeats: 2, max_num_seqs_try: [128, 96, 64, 32],
+         max_num_batched_tokens: 2048, modes: [prod_sweep, production, greedy]}
+      - {name: fp4, format: nvfp4_w4a16, engine: vllm, weight_bits: 4, repeats: 2, max_num_seqs_try: [512, 256],
+         max_num_batched_tokens: 2048, model_path: {9b: runs/e10_quant_se_fp4/model}, modes: [prod_sweep, production, greedy]}
