@@ -133,3 +133,47 @@ def test_one_shot_prompt_uses_only_the_first_exemplar():
     assert samples[1]["problem"] not in prompt
     # The two-shot prompt starts with the one-shot exemplar block.
     assert build_prompt("What is 1+1?", "fewshot_math2").startswith(format_exemplar(samples[0]))
+
+
+def test_choose_test_subset_stratified_disjoint_and_deterministic():
+    from sllm.data import choose_test_subset
+
+    subjects = ("algebra", "geometry")
+    levels = ("Level 1", "Level 2")
+    test_rows = []
+    for i in range(100):
+        prob = f"test problem {i}"
+        test_rows.append(
+            {
+                "id": problem_id(prob),
+                "problem": prob,
+                "answer": str(i),
+                "type": subjects[i % 2],
+                "level": levels[(i // 2) % 2],
+            }
+        )
+    # Include 10 MATH-500 rows (1 matched by whitespace-normalized text) and 2 overlapping train rows.
+    math500 = [dict(r) for r in test_rows[:10]]
+    math500[0]["problem"] = "test   problem 0"
+    math500[0]["id"] = problem_id(math500[0]["problem"])
+    excluded_rows = [test_rows[10], test_rows[11]]
+
+    chosen, meta = choose_test_subset(
+        test_rows, math500, excluded_rows=excluded_rows, excluded_problems=set(), size=40, seed=0
+    )
+    again, _ = choose_test_subset(
+        test_rows, math500, excluded_rows=excluded_rows, excluded_problems=set(), size=40, seed=0
+    )
+    assert [r["id"] for r in chosen] == [r["id"] for r in again]
+    assert len(chosen) == 40
+    assert meta["matched_math500_removed"] == 10
+    assert len(meta["overlap_excluded_ids"]) == 2
+    assert {r["id"] for r in chosen}.isdisjoint({r["id"] for r in test_rows[:12]})
+    # Proportional strata: ~10 per (subject, level) cell
+    assert sum(meta["stratum_counts"].values()) == 40
+    assert all(8 <= c <= 12 for c in meta["stratum_counts"].values())
+
+    # Fails if a MATH-500 problem is missing from test_rows
+    missing_m500 = math500 + [{"id": "deadbeef1234", "problem": "nonexistent", "answer": "0"}]
+    with pytest.raises(RuntimeError, match="expected 11 MATH-500 matches"):
+        choose_test_subset(test_rows, missing_m500, excluded_rows=[], excluded_problems=set(), size=40, seed=0)

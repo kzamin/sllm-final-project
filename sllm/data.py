@@ -213,6 +213,124 @@ def load_math_train() -> list[dict]:
     return rows
 
 
+def load_math_test() -> list[dict]:
+    rows = []
+    for subject in SUBJECTS:
+        logger.info("loading hendrycks_math %s test", subject)
+        dataset = _load_split("EleutherAI/hendrycks_math", subject, "test")
+        for doc in dataset:
+            rows.append(row_from_doc(doc))
+    return rows
+
+
+def choose_test_subset(
+    test_rows: list[dict],
+    math500_rows: list[dict],
+    excluded_rows: list[dict],
+    excluded_problems: set[str],
+    size: int = 2000,
+    seed: int = 0,
+) -> tuple[list[dict], dict]:
+    """Stratified subset of MATH test problems disjoint from MATH-500, train/val splits, and exemplars.
+
+    Removes exact MATH-500 matches (asserting all len(math500_rows) are matched), excludes any
+    problem overlapping ``excluded_rows`` or ``excluded_problems`` by id or collapsed text, then
+    samples ``size`` problems proportionally across (type, level) strata using largest-remainder
+    rounding. Deterministic for a given ``seed``.
+    """
+    from collections import defaultdict
+
+    dropped_missing = [row["id"] for row in test_rows if not row.get("answer")]
+    with_answers = [row for row in test_rows if row.get("answer")]
+
+    # Deduplicate test rows by id (defensive; Hendrycks MATH test ids are unique).
+    unique_by_id: dict[str, dict] = {}
+    for row in with_answers:
+        unique_by_id.setdefault(row["id"], row)
+    dedup_test = sorted(unique_by_id.values(), key=lambda r: r["id"])
+
+    math500_ids = {row["id"] for row in math500_rows}
+    math500_norm = {collapse_ws(row["problem"]) for row in math500_rows}
+    matched_m500 = [
+        row for row in dedup_test
+        if row["id"] in math500_ids or collapse_ws(row["problem"]) in math500_norm
+    ]
+    if len(matched_m500) != len(math500_rows):
+        raise RuntimeError(
+            f"expected {len(math500_rows)} MATH-500 matches in MATH test, found {len(matched_m500)}"
+        )
+    matched_m500_ids = {row["id"] for row in matched_m500}
+
+    excl_ids = {row["id"] for row in excluded_rows} | {problem_id(text) for text in excluded_problems}
+    excl_norm = {collapse_ws(row["problem"]) for row in excluded_rows} | {
+        collapse_ws(text) for text in excluded_problems
+    }
+
+    eligible: list[dict] = []
+    overlap_excluded: list[str] = []
+    for row in dedup_test:
+        if row["id"] in matched_m500_ids:
+            continue
+        if row["id"] in excl_ids or collapse_ws(row["problem"]) in excl_norm:
+            overlap_excluded.append(row["id"])
+            continue
+        eligible.append(row)
+
+    if len(eligible) < size:
+        raise RuntimeError(f"need {size} eligible MATH test problems, found {len(eligible)}")
+
+    strata: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for row in eligible:
+        strata[(str(row.get("type", "")), str(row.get("level", "")))].append(row)
+
+    total = len(eligible)
+    quotas: dict[tuple[str, str], int] = {}
+    remainders: list[tuple[float, tuple[str, str]]] = []
+    for key in sorted(strata):
+        exact = size * len(strata[key]) / total
+        base = int(exact)
+        quotas[key] = base
+        remainders.append((exact - base, key))
+    leftover = size - sum(quotas.values())
+    remainders.sort(key=lambda item: (-item[0], item[1]))
+    for _, key in remainders[:leftover]:
+        quotas[key] += 1
+
+    rng = random.Random(seed)
+    chosen: list[dict] = []
+    stratum_counts: dict[str, int] = {}
+    for key in sorted(strata):
+        pool = sorted(strata[key], key=lambda r: r["id"])
+        rng.shuffle(pool)
+        picked = pool[: quotas[key]]
+        chosen.extend(picked)
+        stratum_counts[f"{key[0]}|{key[1]}"] = len(picked)
+
+    rng.shuffle(chosen)
+
+    chosen_ids = {row["id"] for row in chosen}
+    chosen_norm = {collapse_ws(row["problem"]) for row in chosen}
+    if len(chosen) != size or len(chosen_ids) != size:
+        raise RuntimeError(f"test subset size/uniqueness mismatch: {len(chosen)} / {len(chosen_ids)}")
+    if chosen_ids & math500_ids or chosen_norm & math500_norm:
+        raise RuntimeError("chosen test subset overlaps MATH-500")
+    if chosen_ids & excl_ids or chosen_norm & excl_norm:
+        raise RuntimeError("chosen test subset overlaps train/val splits or exemplars")
+
+    meta = {
+        "seed": seed,
+        "size": size,
+        "source_test_total": len(test_rows),
+        "dropped_missing_answer": dropped_missing,
+        "matched_math500_removed": len(matched_m500),
+        "overlap_excluded_ids": sorted(overlap_excluded),
+        "eligible_pool_size": len(eligible),
+        "stratum_counts": stratum_counts,
+        "ids": [row["id"] for row in chosen],
+    }
+    return chosen, meta
+
+
 def load_math500() -> list[dict]:
     logger.info("loading MATH-500")
     try:
@@ -293,6 +411,33 @@ def prepare(cfg: dict) -> None:
         "wrote math500=%d val500=%d pilot500=%d pilot1000=%d",
         len(math500), len(val), len(pilot), len(pilot1000),
     )
+
+    extra_cfg = cfg.get("math_test_extra")
+    if extra_cfg:
+        rel = str(extra_cfg["rel"])
+        size = int(extra_cfg["size"])
+        seed = int(extra_cfg.get("seed", 0))
+        test_rows = load_math_test()
+        extra_rows, meta = choose_test_subset(
+            test_rows,
+            math500,
+            excluded_rows=val + pilot1000,
+            excluded_problems=excluded,
+            size=size,
+            seed=seed,
+        )
+        _require_answers(rel, extra_rows)
+        check_unchanged(storage, rel, extra_rows)
+        _write_rows(storage, rel, extra_rows)
+        combined_rel = extra_cfg.get("combined_rel")
+        if combined_rel:
+            combined = math500 + extra_rows
+            check_unchanged(storage, str(combined_rel), combined)
+            _write_rows(storage, str(combined_rel), combined)
+        splits_rel = str(extra_cfg.get("splits_rel", "data/math2500_splits.json"))
+        storage.write_text_remote(splits_rel, json.dumps(meta, indent=2) + "\n")
+        logger.info("wrote %s=%d (eligible=%d, overlap_excluded=%d)",
+                    rel, len(extra_rows), meta["eligible_pool_size"], len(meta["overlap_excluded_ids"]))
 
 
 def main(argv: list[str] | None = None) -> int:
