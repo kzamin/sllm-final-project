@@ -665,6 +665,7 @@ def test_exp12_unified_serving_config_and_new_harness_features(tmp_path, monkeyp
         "e12_hf_9b",
         "e12_sglang_diag",
         "e12_trtllm_9b",
+        "e12_spec_draft_patch",
     ]
 
     # Verify max_seq_len override on trtllm & vllm server commands
@@ -781,3 +782,66 @@ def test_exp12_unified_serving_config_and_new_harness_features(tmp_path, monkeyp
     assert [r["in_flight"] for r in hf_rows] == [4] and hf_rows[0]["peak_gpu_gb"] == 18.5
     assert any("CUDA out of memory" in e["error"] for e in hf_errs)
     loop.call_soon_threadsafe(loop.stop)
+
+
+def test_vllm_draft_shim_bypasses_qwen35_mtp_and_stays_picklable(monkeypatch, tmp_path):
+    import functools
+    import pickle
+    from types import SimpleNamespace
+
+    from scripts.bench import vllm_draft_shim as shim
+
+    calls = []
+
+    class FakeSpecConfig:
+        @staticmethod
+        def hf_config_override(hf_config, transformers_mtp_overrides=None):
+            calls.append((hf_config.model_type, transformers_mtp_overrides))
+            if hf_config.model_type in ("qwen3_5", "qwen3_5_text"):
+                hf_config.model_type = "qwen3_5_mtp"
+                hf_config.architectures = ["Qwen3_5MTP"]
+            return hf_config
+
+    monkeypatch.setattr(shim, "_ORIG_HF_CONFIG_OVERRIDE", None)
+    monkeypatch.setattr(shim, "_LOGGED_TYPES", set())
+    assert shim.install_patch(FakeSpecConfig) is True
+    assert shim.install_patch(FakeSpecConfig) is True  # idempotent
+
+    # Disabled by default: original MTP rewrite runs unchanged
+    monkeypatch.delenv("SLLM_STANDALONE_DRAFT", raising=False)
+    cfg0 = SimpleNamespace(model_type="qwen3_5", architectures=["Qwen3_5ForConditionalGeneration"])
+    out0 = FakeSpecConfig.hf_config_override(cfg0)
+    assert out0.model_type == "qwen3_5_mtp" and len(calls) == 1
+
+    # Enabled: Qwen3.5 standalone draft keeps its model_type and architectures
+    monkeypatch.setenv("SLLM_STANDALONE_DRAFT", "1")
+    cfg1 = SimpleNamespace(model_type="qwen3_5", architectures=["Qwen3_5ForConditionalGeneration"])
+    out1 = FakeSpecConfig.hf_config_override(cfg1)
+    assert out1.model_type == "qwen3_5" and out1.architectures == ["Qwen3_5ForConditionalGeneration"]
+    cfg2 = SimpleNamespace(model_type="qwen3_5_text", architectures=["Qwen3_5ForCausalLM"])
+    out2 = FakeSpecConfig.hf_config_override(cfg2)
+    assert out2.model_type == "qwen3_5_text" and out2.architectures == ["Qwen3_5ForCausalLM"]
+
+    # Non-Qwen3.5 configs and explicit transformers_mtp_overrides still delegate to original
+    cfg3 = SimpleNamespace(model_type="llama", architectures=["LlamaForCausalLM"])
+    FakeSpecConfig.hf_config_override(cfg3)
+    assert calls[-1] == ("llama", None)
+    cfg4 = SimpleNamespace(model_type="qwen3_5", architectures=["Qwen3_5ForConditionalGeneration"])
+    FakeSpecConfig.hf_config_override(cfg4, {"architectures": ["TransformersForMTP"]})
+    assert calls[-1][0] == "qwen3_5_mtp" or calls[-1][1] == {"architectures": ["TransformersForMTP"]}
+
+    # Must stay picklable for vLLM's spawned EngineCore process
+    fn = functools.partial(FakeSpecConfig.hf_config_override, transformers_mtp_overrides=None)
+    reloaded = pickle.loads(pickle.dumps(fn))
+    cfg5 = SimpleNamespace(model_type="qwen3_5", architectures=["Qwen3_5ForConditionalGeneration"])
+    assert reloaded(cfg5).model_type == "qwen3_5"
+
+    # Server subprocess env: untouched for normal variants, patched ONLY when standalone_draft=True
+    monkeypatch.delenv("SLLM_STANDALONE_DRAFT", raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    env_normal = Server("vllm", "m", tmp_path / "a.log", standalone_draft=False).subprocess_env()
+    assert "SLLM_STANDALONE_DRAFT" not in env_normal and "PYTHONPATH" not in env_normal
+    env_shim = Server("vllm", "m", tmp_path / "b.log", standalone_draft=True).subprocess_env()
+    assert env_shim["SLLM_STANDALONE_DRAFT"] == "1"
+    assert env_shim["PYTHONPATH"].split(":")[0].endswith("scripts/bench/draft_shim")
+    assert Path(env_shim["PYTHONPATH"].split(":")[0], "sitecustomize.py").is_file()

@@ -357,6 +357,7 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                 tries = pick(variant, "max_num_seqs_try", mkey, None)
                 cands = [int(x) for x in tries] if tries else [pick(variant, "max_num_seqs", mkey, mcfg.get("max_num_seqs"))]
                 max_seq_len = int(pick(variant, "max_seq_len", mkey, 4096))
+                standalone_draft = bool(pick(variant, "standalone_draft", mkey, False))
                 for method in methods:
                     if spec is not None:
                         spec_try = dict(spec)
@@ -377,7 +378,8 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                                      llm_api_options=variant.get("llm_api_options"),
                                      dtype=variant.get("dtype", "bfloat16"),
                                      enable_prefix_caching=enable_pc,
-                                     max_seq_len=max_seq_len)
+                                     max_seq_len=max_seq_len,
+                                     standalone_draft=standalone_draft)
                         srv.stop()
                         try:
                             load = srv.start()
@@ -435,7 +437,8 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                             "dtype": variant.get("dtype", "bfloat16"), "model_path": bucket_path,
                             "max_num_seqs": used_mns[0], "max_num_batched_tokens": pick(variant, "max_num_batched_tokens", mkey, None),
                             "max_num_seqs_tried": cands, "max_seq_len": max_seq_len,
-                            "checkpoint_sha256": ckpt_hash, "draft_model": draft_model_orig, **facts}
+                            "checkpoint_sha256": ckpt_hash, "draft_model": draft_model_orig,
+                            "standalone_draft": standalone_draft, **facts}
                     row = summarise(cell, res, gs or [None] * len(res), wall, mon, mode != "sweep")
                     row.update(spec_delta(spec0, spec1))
                     row["steady_output_tokens_per_s"] = steady_tokens_per_s(res, wall)

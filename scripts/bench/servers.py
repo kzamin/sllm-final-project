@@ -39,11 +39,12 @@ class Server:
                  speculative_config: dict | None = None, quantization: str | None = None,
                  max_num_batched_tokens: int | None = None, llm_api_options: dict | None = None,
                  dtype: str = "bfloat16", enable_prefix_caching: bool = True,
-                 max_seq_len: int = 4096) -> None:
+                 max_seq_len: int = 4096, standalone_draft: bool = False) -> None:
         self.engine, self.model, self.log_path = engine, model, log_path
         self.dtype = dtype
         self.enable_prefix_caching = bool(enable_prefix_caching)
         self.max_seq_len = int(max_seq_len)
+        self.standalone_draft = bool(standalone_draft)
         self.max_num_seqs, self.mem_fraction, self.setup_timeout = max_num_seqs, mem_fraction, setup_timeout
         self.extra_args = [str(a) for a in (extra_args or [])]
         self.speculative_config, self.quantization = speculative_config, quantization
@@ -120,10 +121,15 @@ class Server:
             body["include_stop_str_in_output"] = True  # ignored if unsupported; the driver restores it if missing
         return body
 
-    def start(self) -> float:
-        cmd = self.command()
-        self.flags = cmd
+    def subprocess_env(self) -> dict[str, str]:
         env = {**os.environ, "VLLM_USE_FLASHINFER_SAMPLER": "0"}
+        if self.engine == "vllm" and self.standalone_draft:
+            shim_dir = str(Path(__file__).resolve().parent / "draft_shim")
+            repo_root = str(Path(__file__).resolve().parents[2])
+            existing = env.get("PYTHONPATH", "")
+            parts = [shim_dir, repo_root] + ([existing] if existing else [])
+            env["PYTHONPATH"] = os.pathsep.join(parts)
+            env["SLLM_STANDALONE_DRAFT"] = "1"
         if self.engine == "sglang":  # exp 7 venv path, kept for reference
             # The VM image has no system CUDA toolkit. The SGLang venv carries nvcc and ninja from pip.
             venv = Path(SGLANG_PY).parent
@@ -132,6 +138,12 @@ class Server:
             env["PATH"] = f"{venv}:{cu / 'bin' if cu else ''}:{env.get('PATH', '')}"
             if cu:
                 env["CUDA_HOME"] = str(cu)
+        return env
+
+    def start(self) -> float:
+        cmd = self.command()
+        self.flags = cmd
+        env = self.subprocess_env()
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         log = open(self.log_path, "w")
         t0 = time.time()

@@ -29,6 +29,7 @@ SERVING_SECTIONS = (
     ("hf_9b", "5b. HF Transformers Static Batching — 9B", "e12_hf_9b"),
     ("sglang_diag", "6. SGLang Speed Diagnosis (2B, <=90 min)", "e12_sglang_diag"),
     ("trtllm_9b", "7. TensorRT-LLM 9B OOM Diagnosis (<=60 min)", "e12_trtllm_9b"),
+    ("spec_draft_patch", "8. Draft-Model Spec Dec (Standalone Shim) — 2B Target", "e12_spec_draft_patch"),
 )
 
 

@@ -285,3 +285,29 @@ jobs:
          problem_limit: 50, in_flight: 16, repeats: 1, modes: [production],
          extra_args: ["--max_batch_size", "32", "--max_num_tokens", "4096"],
          llm_api_options: {quant_config: {quant_algo: "FP8"}}}
+
+  # ---------------------------------------------------------------------------
+  # Priority 9 (cap 60 min = 3,600 s): Draft-model spec dec with standalone shim
+  # Sets SLLM_STANDALONE_DRAFT=1 + scripts/bench/draft_shim on PYTHONPATH for the
+  # server subprocess only, bypassing vLLM 0.33's qwen3_5 -> qwen3_5_mtp rewrite
+  # so StandaloneARSpeculator is reached. Expected outcome: numbers or a new exact
+  # hybrid-draft error recorded in errors.jsonl.
+  # ---------------------------------------------------------------------------
+  e12_spec_draft_patch:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 3600
+    deadline_s: 300
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 16}
+    variants:
+      - {name: draft08_patch_k3_2b, format: bf16, engine: vllm, models: ["2b"],
+         standalone_draft: true, max_num_seqs: 512, max_num_batched_tokens: 0,
+         problem_limit: 40, in_flight_levels: [16, 64], repeats: 1, modes: [production],
+         speculative_config: {method: draft_model, model: Qwen/Qwen3.5-0.8B-Base, num_speculative_tokens: 3},
+         method_fallbacks: [null]}
+      - {name: draft08_sft_wc_patch_k3_2b, format: bf16, engine: vllm, models: ["2b"],
+         standalone_draft: true, max_num_seqs: 512, max_num_batched_tokens: 0,
+         problem_limit: 40, in_flight_levels: [16, 64], repeats: 1, modes: [production],
+         speculative_config: {method: draft_model, model: runs/e6_train_wc_1000_s0/final, num_speculative_tokens: 3},
+         method_fallbacks: [null]}
