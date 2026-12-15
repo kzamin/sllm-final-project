@@ -253,7 +253,11 @@ def slide_figure(res: dict, out: Path) -> None:
         for i, v in enumerate(res[mkey]):
             e = res[mkey][v]
             if e.get("status") != "ok":
-                ax.text(i, top * 0.03, "not run" if e.get("status") == "not run" else "unsupported", ha="center", fontsize=11, color="#666666")
+                if e.get("status") == "sweep only" and e.get("sweep"):
+                    sw = max(r["steady_output_tokens_per_s"] or 0 for r in e["sweep"])
+                    ax.text(i, top * 0.03, f"sweep only\n(max {sw:,.0f} tok/s)\nno accuracy run", ha="center", fontsize=10, color="#666666")
+                else:
+                    ax.text(i, top * 0.03, "not run" if e.get("status") == "not run" else "unsupported", ha="center", fontsize=11, color="#666666")
                 continue
             ax.bar(i, e["steady_tps"], width=0.62, color=COLORS[v], hatch=HATCH[v], edgecolor="white", linewidth=0)
             lo, hi = e.get("steady_min"), e.get("steady_max")
