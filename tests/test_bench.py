@@ -649,3 +649,135 @@ def test_exp12_serve_config_validates():
     cfg = load_config("configs/exp12_serve.yaml")
     bench_jobs = [name for stage, name in job_plan(cfg) if stage == "bench"]
     assert bench_jobs == ["e12_serve_prefix", "e12_serve_batchn", "e12_serve_batched_tok"]
+
+
+def test_exp12_unified_serving_config_and_new_harness_features(tmp_path, monkeypatch):
+    from sllm.config import job_plan, load_config
+
+    cfg = load_config("configs/exp12.yaml")
+    bench_jobs = [name for stage, name in job_plan(cfg) if stage == "bench"]
+    assert bench_jobs == [
+        "e12_spec_draft_2b",
+        "e12_spec_draft_9b",
+        "e12_serve_prefix",
+        "e12_serve_batchn",
+        "e12_hf_2b",
+        "e12_hf_9b",
+        "e12_sglang_diag",
+        "e12_trtllm_9b",
+    ]
+
+    # Verify max_seq_len override on trtllm & vllm server commands
+    c_trt = Server("trtllm", "m", tmp_path / "t.log", mem_fraction=0.25, max_seq_len=2048).command()
+    assert c_trt[c_trt.index("--max_seq_len") + 1] == "2048"
+    c_vllm = Server("vllm", "m", tmp_path / "v.log", max_seq_len=2048).command()
+    assert c_vllm[c_vllm.index("--max-model-len") + 1] == "2048"
+
+    # Verify runs/... draft_model resolution + in_flight_levels on one server
+    async def handler(request):
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        await resp.write(b'data: {"choices":[{"text":"The final answer is $2$. I hope it is correct."}]}\n\n')
+        await resp.write(b'data: {"choices":[{"text":"","finish_reason":"stop"}],"usage":{"completion_tokens":8,"prompt_tokens":4}}\n\n')
+        await resp.write(b"data: [DONE]\n\n")
+        return resp
+
+    seen_specs = []
+
+    class FakeServer(Server):
+        def start(self):
+            seen_specs.append(self.speculative_config)
+            return 0.1
+
+        def stop(self):
+            pass
+
+        def log_facts(self):
+            return {"weights_gb": 4.0, "kv_cache_gb": 12.0, "prefix_cache_disabled_in_log": False}
+
+        def spec_counters(self):
+            self._sc = getattr(self, "_sc", 0) + 1
+            return {"drafts": 10.0 * self._sc, "draft_tokens": 30.0 * self._sc, "accepted": 21.0 * self._sc}
+
+        def prefix_counters(self):
+            return None
+
+        def counter(self, name):
+            return 0.0
+
+    port = 18771
+
+    async def serve():
+        app = web.Application()
+        app.router.add_post("/v1/completions", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(serve())
+    import threading
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+
+    monkeypatch.setattr(V, "Server", lambda *a, **k: _with_port(FakeServer(*a, **k), port))
+    monkeypatch.setattr(V, "ensure_gpu_free", lambda *a, **k: 0)
+    monkeypatch.setattr(V, "gpu_used_mib", lambda: 5000)
+    monkeypatch.setattr(V, "setup_image", lambda e: None)
+    monkeypatch.setattr(V, "engine_version", lambda e: "fake")
+
+    class St(_Storage):
+        def local_path(self, rel):
+            return tmp_path / "store" / rel
+
+        def pull(self, rel):
+            d = tmp_path / "store" / rel
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "config.json").write_text("{}")
+
+    bench = [{"id": f"p{i}", "problem": f"q{i}", "answer": "2", "level": "Level 1"} for i in range(4)]
+    job = {
+        "models": {"2b": {"name": "m", "requests_per_problem": 1, "in_flight": 4}},
+        "variants": [
+            {"name": "draft_sft", "engine": "vllm", "models": ["2b"], "in_flight_levels": [4, 16],
+             "modes": ["production"], "repeats": 1,
+             "speculative_config": {"method": "draft_model", "model": "runs/e6_train_wc_1000_s0/final",
+                                    "num_speculative_tokens": 3}},
+        ],
+    }
+    root = tmp_path / "run_draft"
+    rp, ep = root / "results" / "bench.jsonl", root / "errors.jsonl"
+    from scripts.bench.common import prompts_for
+
+    V.run_variants(job, "e12_draft_test", St(), root, bench, ["w"] * 2, prompts_for, ep, rp)
+    rows = [json.loads(l) for l in rp.read_text().splitlines()]
+    assert [r["in_flight"] for r in rows] == [4, 16]
+    assert len(seen_specs) == 1  # single server served both in-flight levels
+    assert seen_specs[0]["model"].endswith("runs/e6_train_wc_1000_s0/final")
+    assert rows[0]["draft_model"] == "runs/e6_train_wc_1000_s0/final"
+    assert abs(rows[0]["spec_acceptance_rate"] - 0.7) < 1e-6
+
+    # Verify transformers engine inside variants.py catches OOM at high batch while preserving small batch
+    from scripts.bench import hf_generate as HF
+
+    def fake_generate_all(model_name, prompts, batch_size, params, stop, ignore_eos, deadline_s=None):
+        if batch_size >= 16:
+            raise RuntimeError("CUDA out of memory")
+        res = [{"ok": True, "text": "The final answer is $2$. I hope it is correct.", "ttft": None,
+                "e2e": 1.0, "finish": "stop", "start": 0.0, "end": 1.0, "output_tokens": 10, "prompt_tokens": 5}
+               for _ in prompts]
+        return res, 1.0, {"load_seconds": 0.2, "peak_gpu_gb": 18.5, "partial": False}
+
+    monkeypatch.setattr(HF, "generate_all", fake_generate_all)
+    hf_job = {
+        "models": {"9b": {"name": "m9", "requests_per_problem": 1, "in_flight": 4}},
+        "variants": [{"name": "hf_9b", "engine": "transformers", "models": ["9b"],
+                      "in_flight_levels": [4, 16], "modes": ["production"]}],
+    }
+    root2 = tmp_path / "run_hf"
+    rp2, ep2 = root2 / "results" / "bench.jsonl", root2 / "errors.jsonl"
+    V.run_variants(hf_job, "e12_hf_test", St(), root2, bench, ["w"] * 2, prompts_for, ep2, rp2)
+    hf_rows = [json.loads(l) for l in rp2.read_text().splitlines()]
+    hf_errs = [json.loads(l) for l in ep2.read_text().splitlines()]
+    assert [r["in_flight"] for r in hf_rows] == [4] and hf_rows[0]["peak_gpu_gb"] == 18.5
+    assert any("CUDA out of memory" in e["error"] for e in hf_errs)
+    loop.call_soon_threadsafe(loop.stop)

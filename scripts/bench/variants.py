@@ -78,6 +78,11 @@ def engine_version(engine: str) -> str:
             return "vllm " + metadata.version("vllm")
         except Exception:
             return "vllm"
+    if engine == "transformers":
+        try:
+            return "transformers " + metadata.version("transformers")
+        except Exception:
+            return "transformers"
     out = subprocess.run(["docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", IMAGES[engine]],
                          capture_output=True, text=True).stdout.strip()
     return f"{IMAGES[engine]} {out}".strip()
@@ -229,7 +234,11 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
             enable_pc = bool(pick(variant, "enable_prefix_caching", mkey, True))
             prod_prompts = [p for p in use_prompts for _ in range(n_prod)]
             prod_golds = [g for g in use_golds for _ in range(n_prod)]
-            flight = int(pick(variant, "in_flight", mkey, mcfg["in_flight"]))
+            raw_flight = pick(variant, "in_flight_levels", mkey, None)
+            if raw_flight is None:
+                raw_flight = pick(variant, "in_flight", mkey, mcfg["in_flight"])
+            prod_flights = [int(x) for x in raw_flight] if isinstance(raw_flight, (list, tuple)) else [int(raw_flight)]
+            flight = prod_flights[0]
             reps = int(variant.get("repeats", 1))
             modes = variant.get("modes", ["production", "greedy"])
             levels = [int(x) for x in pick(variant, "levels", mkey, SWEEP_LEVELS)]
@@ -243,7 +252,7 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
 
             def make_plan() -> list[tuple[str, int, int]]:
                 """Cells still to run. With prod_sweep, production and greedy wait for the chosen level."""
-                fl = flight
+                fls = prod_flights
                 plan = []
                 if prod_sweep:
                     if used_mns[0] is None:  # after a restart, the value an earlier server start settled on
@@ -254,13 +263,14 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                     if nxt is not None:
                         plan.append(("prod_sweep", nxt, 0))
                         return plan
-                    fl = select_level(sweep_rows())
-                    if fl is None:
+                    chosen = select_level(sweep_rows())
+                    if chosen is None:
                         return []
+                    fls = [chosen]
                 if "production" in modes:
-                    plan += [("production", fl, r) for r in range(reps)]
+                    plan += [("production", fl, r) for fl in fls for r in range(reps)]
                 if "greedy" in modes:
-                    plan += [("greedy", fl, r) for r in range(int(variant.get("greedy_repeats", 1)))]
+                    plan += [("greedy", fls[0], r) for r in range(int(variant.get("greedy_repeats", 1)))]
                 if "sweep" in modes:
                     plan += [("sweep", int(f), 0) for f in variant.get("sweep", mcfg.get("sweep", [1, 4, 16]))]
                 return [(m, f, r) for (m, f, r) in plan
@@ -270,6 +280,51 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
             if not plan:
                 if variant.get("group") and done({**key0, "engine": engine, "mode": "production"}):
                     group_ok.add((variant["group"], mkey))
+                continue
+
+            if engine == "transformers":
+                # In-process HF Transformers baseline; always run inside its own job process so GPU memory is
+                # cleanly reclaimed by the OS before any other engine starts (Exp 8 lesson).
+                from scripts.bench.hf_generate import generate_all
+
+                for mode, bs, rep in plan:
+                    if time.time() - t_start > budget:
+                        err(variant, mkey, f"skipped bs={bs}: job budget {budget:.0f}s used")
+                        break
+                    deadline = variant.get("deadline_s", job.get("deadline_s"))
+                    try:
+                        used_before = ensure_gpu_free()
+                        with GpuMonitor() as mon:
+                            res, wall, info = generate_all(
+                                model, prod_prompts, bs, {**PROD, "top_k": 3}, STOP,
+                                ignore_eos=(mode == "sweep"), deadline_s=deadline,
+                            )
+                        cell = {**key0, "engine": engine, "model_name": model, "gpu": "NVIDIA L4", "mode": mode,
+                                "in_flight": bs, "repeat": rep, "engine_version": engine_version(engine),
+                                "flags": {"batch": bs, "dtype": variant.get("dtype", "bfloat16")},
+                                "load_seconds": info["load_seconds"], "prefix_cache_hit_rate": None,
+                                "enable_prefix_caching": False, "samples_per_request": 1,
+                                "gpu_used_mib_before": used_before, "gpu_used_mib_after_load": None,
+                                "dtype": variant.get("dtype", "bfloat16"), "model_path": None,
+                                "max_num_seqs": bs, "max_num_batched_tokens": None, "max_num_seqs_tried": [bs],
+                                "checkpoint_sha256": None, "draft_model": None}
+                        row = summarise(cell, res, prod_golds, wall, mon, mode != "sweep")
+                        row["peak_gpu_gb"] = info.get("peak_gpu_gb") or row.get("peak_gpu_gb")
+                        row["steady_output_tokens_per_s"] = steady_tokens_per_s(res, wall)
+                        row["hard_failed_requests"], row["deadline_dropped"] = hard_failures(res)
+                        row["preemptions"] = 0.0
+                        row["format"] = variant.get("format", variant["name"])
+                        row["partial"] = bool(info.get("partial") or row["failed_requests"] > 0)
+                        append_jsonl(results_path, row)
+                        name = f"{variant['name']}_{mkey}_{mode}_{bs}_{rep}"
+                        path = root / "requests" / f"{name}.jsonl"
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(dumps_jsonl(res), encoding="utf-8")
+                        for rel in ("results/bench.jsonl", f"requests/{name}.jsonl"):
+                            storage.push(f"runs/{job_name}/{rel}")
+                    except Exception as exc:
+                        traceback.print_exc()
+                        err(variant, mkey, f"transformers bs={bs} failed: {exc!r}")
                 continue
 
             extra_args = pick(variant, "extra_args_by_model", mkey, None)
@@ -294,24 +349,35 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                     ckpt_hash = hash_checkpoint(Path(served))
                 used_before = ensure_gpu_free()
                 spec = dict(variant["speculative_config"]) if variant.get("speculative_config") else None
-                methods = [spec["method"], *variant.get("method_fallbacks", [])] if spec else [None]
+                draft_model_orig = spec.get("model") if spec else None
+                if spec and isinstance(draft_model_orig, str) and draft_model_orig.startswith("runs/"):
+                    spec["model"] = str(ensure_model_dir(storage, draft_model_orig))
+                methods = [spec.get("method"), *variant.get("method_fallbacks", [])] if spec else [None]
                 last_exc = None
                 tries = pick(variant, "max_num_seqs_try", mkey, None)
                 cands = [int(x) for x in tries] if tries else [pick(variant, "max_num_seqs", mkey, mcfg.get("max_num_seqs"))]
+                max_seq_len = int(pick(variant, "max_seq_len", mkey, 4096))
                 for method in methods:
-                    if spec:
-                        spec["method"] = method
+                    if spec is not None:
+                        spec_try = dict(spec)
+                        if method is None:
+                            spec_try.pop("method", None)
+                        else:
+                            spec_try["method"] = method
+                    else:
+                        spec_try = None
                     for mns in cands:
                         srv = Server(engine, served, root / "server_logs" / f"{variant['name']}_{mkey}.log",
                                      max_num_seqs=mns if engine == "vllm" else None,
                                      mem_fraction=float(pick(variant, "mem_fraction", mkey, 0.92)),
                                      setup_timeout=int(variant.get("setup_timeout_s", 1800)),
-                                     extra_args=list(extra_args), speculative_config=spec,
+                                     extra_args=list(extra_args), speculative_config=spec_try,
                                      quantization=variant.get("quantization"),
                                      max_num_batched_tokens=pick(variant, "max_num_batched_tokens", mkey, None),
                                      llm_api_options=variant.get("llm_api_options"),
                                      dtype=variant.get("dtype", "bfloat16"),
-                                     enable_prefix_caching=enable_pc)
+                                     enable_prefix_caching=enable_pc,
+                                     max_seq_len=max_seq_len)
                         srv.stop()
                         try:
                             load = srv.start()
@@ -368,8 +434,8 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                             "gpu_used_mib_before": used_before, "gpu_used_mib_after_load": after_load_mib,
                             "dtype": variant.get("dtype", "bfloat16"), "model_path": bucket_path,
                             "max_num_seqs": used_mns[0], "max_num_batched_tokens": pick(variant, "max_num_batched_tokens", mkey, None),
-                            "max_num_seqs_tried": cands,
-                            "checkpoint_sha256": ckpt_hash, **facts}
+                            "max_num_seqs_tried": cands, "max_seq_len": max_seq_len,
+                            "checkpoint_sha256": ckpt_hash, "draft_model": draft_model_orig, **facts}
                     row = summarise(cell, res, gs or [None] * len(res), wall, mon, mode != "sweep")
                     row.update(spec_delta(spec0, spec1))
                     row["steady_output_tokens_per_s"] = steady_tokens_per_s(res, wall)

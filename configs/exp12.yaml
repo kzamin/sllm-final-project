@@ -1,0 +1,287 @@
+# Experiment 12 (SERVING ONLY): draft-model speculative decoding, compact vLLM serving levers,
+# HF Transformers 2B & 9B in isolated processes, SGLang speed diagnosis (<=90 min), and
+# TensorRT-LLM 9B OOM diagnosis (<=60 min).
+#
+# One process per job (DONE marker per job; safe to resume on Spot/stop). Jobs run in strict
+# priority order. Each cell has a hard deadline_s and each job has a hard budget_s so one slow or
+# failing engine never blocks later jobs. Total realistic runtime: ~5.77 GPU-h (hard cap sum 7.92 h,
+# <= 10 h target). Provisioning-agnostic (no VM names).
+#
+# Exp 10 confirmed settings used here:
+#   - 2B BF16: max_num_seqs=512, in_flight=256 (2,530 steady tok/s; 93% of 512 peak).
+#   - 9B FP8:  max_num_seqs=256, max_num_batched_tokens=2048, in_flight=128 (confirmed best: 771 tok/s).
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  fewshot_math1: minerva1
+  fewshot_math2: minerva2
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Priority 1 (~1.10 GPU-h, cap 1.50 h): Draft-model speculative decoding on 2B
+  # Tests vLLM 0.33 draft_model support on hybrid Gated-DeltaNet with ample VRAM,
+  # comparing untuned 0.8B and our trained WC s0 student (runs/e6_train_wc_1000_s0/final)
+  # at k=3 (and k=5) across in_flight=[16, 64, 256] vs no-spec and MTP-1 controls.
+  # ---------------------------------------------------------------------------
+  e12_spec_draft_2b:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 5400
+    deadline_s: 300
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 16}
+    variants:
+      - {name: nospec_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 80,
+         in_flight_levels: [16, 64, 256], repeats: 1, modes: [production]}
+      - {name: mtp1_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 80,
+         in_flight_levels: [16, 64, 256], repeats: 1, modes: [production],
+         speculative_config: {method: mtp, num_speculative_tokens: 1},
+         method_fallbacks: [qwen3_next_mtp, qwen3_5_mtp]}
+      - {name: draft08_k3_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 80,
+         in_flight_levels: [16, 64, 256], repeats: 1, modes: [production],
+         speculative_config: {method: draft_model, model: Qwen/Qwen3.5-0.8B-Base, num_speculative_tokens: 3},
+         method_fallbacks: [null]}
+      - {name: draft08_sft_wc_k3_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 80,
+         in_flight_levels: [16, 64, 256], repeats: 1, modes: [production],
+         speculative_config: {method: draft_model, model: runs/e6_train_wc_1000_s0/final, num_speculative_tokens: 3},
+         method_fallbacks: [null]}
+      - {name: draft08_k5_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 80,
+         in_flight_levels: [16, 64, 256], repeats: 1, modes: [production],
+         speculative_config: {method: draft_model, model: Qwen/Qwen3.5-0.8B-Base, num_speculative_tokens: 5},
+         method_fallbacks: [null]}
+      - {name: draft08_sft_wc_k5_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 80,
+         in_flight_levels: [16, 64, 256], repeats: 1, modes: [production],
+         speculative_config: {method: draft_model, model: runs/e6_train_wc_1000_s0/final, num_speculative_tokens: 5},
+         method_fallbacks: [null]}
+
+  # ---------------------------------------------------------------------------
+  # Priority 2 (~1.40 GPU-h, cap 1.75 h): Draft-model speculative decoding on 9B
+  # Small-batch regime in_flight=[4, 16, 32] (where speculation should win), both BF16
+  # and FP8 (FP8 removes VRAM tight-fit confound), with untuned 0.8B + trained SE/WC s0 drafts.
+  # ---------------------------------------------------------------------------
+  e12_spec_draft_9b:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 6300
+    deadline_s: 360
+    models:
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 2, in_flight: 4}
+    variants:
+      - {name: nospec_bf16_9b, format: bf16, engine: vllm, models: ["9b"],
+         max_num_seqs_try: {9b: [64, 32]}, max_num_batched_tokens: 2048, problem_limit: 32,
+         in_flight_levels: [4, 16, 32], repeats: 1, modes: [production]}
+      - {name: mtp1_bf16_9b, format: bf16, engine: vllm, models: ["9b"],
+         max_num_seqs_try: {9b: [64, 32]}, max_num_batched_tokens: 2048, problem_limit: 32,
+         in_flight_levels: [4, 16, 32], repeats: 1, modes: [production],
+         speculative_config: {method: mtp, num_speculative_tokens: 1},
+         method_fallbacks: [qwen3_next_mtp, qwen3_5_mtp]}
+      - {name: draft08_bf16_k3_9b, format: bf16, engine: vllm, models: ["9b"],
+         max_num_seqs_try: {9b: [64, 32, 16]}, max_num_batched_tokens: 2048, problem_limit: 32,
+         in_flight_levels: [4, 16, 32], repeats: 1, modes: [production],
+         speculative_config: {method: draft_model, model: Qwen/Qwen3.5-0.8B-Base, num_speculative_tokens: 3},
+         method_fallbacks: [null]}
+      - {name: draft08_sft_se_bf16_k3_9b, format: bf16, engine: vllm, models: ["9b"],
+         max_num_seqs_try: {9b: [64, 32, 16]}, max_num_batched_tokens: 2048, problem_limit: 32,
+         in_flight_levels: [4, 16, 32], repeats: 1, modes: [production],
+         speculative_config: {method: draft_model, model: runs/e6_train_se_1000_s0/final, num_speculative_tokens: 3},
+         method_fallbacks: [null]}
+      - {name: nospec_fp8_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256, 128, 64]}, max_num_batched_tokens: 2048, problem_limit: 32,
+         in_flight_levels: [4, 16, 32], repeats: 1, modes: [production]}
+      - {name: draft08_fp8_k3_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256, 128, 64]}, max_num_batched_tokens: 2048, problem_limit: 32,
+         in_flight_levels: [4, 16, 32], repeats: 1, modes: [production],
+         speculative_config: {method: draft_model, model: Qwen/Qwen3.5-0.8B-Base, num_speculative_tokens: 3},
+         method_fallbacks: [null]}
+      - {name: draft08_sft_se_fp8_k3_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256, 128, 64]}, max_num_batched_tokens: 2048, problem_limit: 32,
+         in_flight_levels: [4, 16, 32], repeats: 1, modes: [production],
+         speculative_config: {method: draft_model, model: runs/e6_train_se_1000_s0/final, num_speculative_tokens: 3},
+         method_fallbacks: [null]}
+      - {name: draft08_sft_wc_fp8_k3_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256, 128, 64]}, max_num_batched_tokens: 2048, problem_limit: 32,
+         in_flight_levels: [4, 16, 32], repeats: 1, modes: [production],
+         speculative_config: {method: draft_model, model: runs/e6_train_wc_1000_s0/final, num_speculative_tokens: 3},
+         method_fallbacks: [null]}
+      - {name: draft08_fp8_k5_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256, 128, 64]}, max_num_batched_tokens: 2048, problem_limit: 32,
+         in_flight_levels: [4, 16, 32], repeats: 1, modes: [production],
+         speculative_config: {method: draft_model, model: Qwen/Qwen3.5-0.8B-Base, num_speculative_tokens: 5},
+         method_fallbacks: [null]}
+
+  # ---------------------------------------------------------------------------
+  # Priority 3 (~0.40 GPU-h, cap 0.67 h): Compact S1 — Prefix Caching ON vs OFF
+  # ---------------------------------------------------------------------------
+  e12_serve_prefix:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 2400
+    deadline_s: 420
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 256}
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 4, in_flight: 128}
+    variants:
+      - {name: prefix_on_2b, format: bf16, engine: vllm, models: ["2b"],
+         enable_prefix_caching: true, max_num_seqs: 512, max_num_batched_tokens: 0,
+         problem_limit: 150, repeats: 2, modes: [production]}
+      - {name: prefix_off_2b, format: bf16, engine: vllm, models: ["2b"],
+         enable_prefix_caching: false, max_num_seqs: 512, max_num_batched_tokens: 0,
+         problem_limit: 150, repeats: 2, modes: [production]}
+      - {name: prefix_on_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         enable_prefix_caching: true, max_num_seqs_try: {9b: [256, 128]}, max_num_batched_tokens: 2048,
+         problem_limit: 100, repeats: 1, modes: [production]}
+      - {name: prefix_off_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         enable_prefix_caching: false, max_num_seqs_try: {9b: [256, 128]}, max_num_batched_tokens: 2048,
+         problem_limit: 100, repeats: 1, modes: [production]}
+
+  # ---------------------------------------------------------------------------
+  # Priority 4 (~0.42 GPU-h, cap 0.75 h): Compact S2 — Parallel Sampling (n > 1 vs n = 1)
+  # ---------------------------------------------------------------------------
+  e12_serve_batchn:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 2700
+    deadline_s: 420
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 256}
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 7, in_flight: 128}
+    variants:
+      - {name: n1_x4_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 100,
+         requests_per_problem: 4, samples_per_request: 1, in_flight: 256, repeats: 1, modes: [production]}
+      - {name: n4_x1_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 100,
+         requests_per_problem: 1, samples_per_request: 4, in_flight: 64, repeats: 1, modes: [production]}
+      - {name: n29_x1_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 100,
+         requests_per_problem: 1, samples_per_request: 29, in_flight: 16, repeats: 1, modes: [production]}
+      - {name: n1_x7_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256, 128]}, max_num_batched_tokens: 2048, problem_limit: 50,
+         requests_per_problem: 7, samples_per_request: 1, in_flight: 128, repeats: 1, modes: [production]}
+      - {name: n7_x1_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256, 128]}, max_num_batched_tokens: 2048, problem_limit: 50,
+         requests_per_problem: 1, samples_per_request: 7, in_flight: 18, repeats: 1, modes: [production]}
+
+  # ---------------------------------------------------------------------------
+  # Priority 5 (~0.20 GPU-h, cap 0.33 h): HF Transformers 2B in its own isolated process
+  # ---------------------------------------------------------------------------
+  e12_hf_2b:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 1200
+    deadline_s: 300
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 1, in_flight: 4}
+    variants:
+      - {name: hf_bf16_2b, format: bf16, engine: transformers, models: ["2b"],
+         problem_limit: 32, in_flight_levels: [4, 8, 16], repeats: 1, modes: [production]}
+
+  # ---------------------------------------------------------------------------
+  # Priority 6 (~0.30 GPU-h, cap 0.42 h): HF Transformers 9B in its own isolated process
+  # Small static batches [4, 8, 16]; OOM at higher batch is caught per-cell cleanly.
+  # ---------------------------------------------------------------------------
+  e12_hf_9b:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 1500
+    deadline_s: 300
+    models:
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 1, in_flight: 4}
+    variants:
+      - {name: hf_bf16_9b, format: bf16, engine: transformers, models: ["9b"],
+         problem_limit: 24, in_flight_levels: [4, 8, 16], repeats: 1, modes: [production]}
+
+  # ---------------------------------------------------------------------------
+  # Priority 7 (~1.20 GPU-h, hard cap 90 min = 5,400 s): SGLang diagnosis on 2B
+  # Tests attention backends, --cuda-graph-config vs --disable-cuda-graph, chunked prefill,
+  # and server-log / TPOT comparison at 32 (and 256) in flight.
+  # ---------------------------------------------------------------------------
+  e12_sglang_diag:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 5400
+    deadline_s: 360
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 32}
+    variants:
+      - {name: sgl_base_noradix, format: bf16, engine: sglang_docker, models: ["2b"],
+         problem_limit: 64, in_flight_levels: [32, 256], repeats: 1, modes: [production],
+         extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--max-running-requests", "256"]}
+      - {name: sgl_attn_flashinfer, format: bf16, engine: sglang_docker, models: ["2b"],
+         problem_limit: 64, in_flight_levels: [32, 256], repeats: 1, modes: [production],
+         extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--max-running-requests", "256",
+                      "--attention-backend", "flashinfer"]}
+      - {name: sgl_attn_triton, format: bf16, engine: sglang_docker, models: ["2b"],
+         problem_limit: 64, in_flight_levels: [32, 256], repeats: 1, modes: [production],
+         extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--max-running-requests", "256",
+                      "--attention-backend", "triton"]}
+      - {name: sgl_cg_full64, format: bf16, engine: sglang_docker, models: ["2b"],
+         problem_limit: 64, in_flight_levels: [32], repeats: 1, modes: [production],
+         extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--max-running-requests", "256",
+                      "--cuda-graph-config", '{"decode":{"backend":"full","max_bs":64}}']}
+      - {name: sgl_no_cg, format: bf16, engine: sglang_docker, models: ["2b"],
+         problem_limit: 64, in_flight_levels: [32], repeats: 1, modes: [production],
+         extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--max-running-requests", "256",
+                      "--disable-cuda-graph"]}
+      - {name: sgl_chunked8k, format: bf16, engine: sglang_docker, models: ["2b"],
+         problem_limit: 64, in_flight_levels: [32, 256], repeats: 1, modes: [production],
+         extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--max-running-requests", "256",
+                      "--chunked-prefill-size", "8192", "--max-prefill-tokens", "16384"]}
+
+  # ---------------------------------------------------------------------------
+  # Priority 8 (~0.75 GPU-h, hard cap 60 min = 3,600 s): TensorRT-LLM 9B OOM diagnosis
+  # Fresh process, empty GPU: lowers free_gpu_memory_fraction, max_batch_size, max_seq_len,
+  # and tests FP8 quant_config. Outputs throughput if it fits or exact OOM error from errors.jsonl.
+  # ---------------------------------------------------------------------------
+  e12_trtllm_9b:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 3600
+    deadline_s: 420
+    models:
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 1, in_flight: 16}
+    variants:
+      - {name: trt9b_bf16_tight, format: bf16, engine: trtllm, models: ["9b"],
+         restore_stop: true, setup_timeout_s: 900, mem_fraction: 0.25, max_seq_len: 2048,
+         problem_limit: 50, in_flight: 8, repeats: 1, modes: [production],
+         extra_args: ["--max_batch_size", "8", "--max_num_tokens", "2048"],
+         llm_api_options: {disable_overlap_scheduler: true}}
+      - {name: trt9b_bf16_min, format: bf16, engine: trtllm, models: ["9b"],
+         restore_stop: true, setup_timeout_s: 900, mem_fraction: 0.10, max_seq_len: 1536,
+         problem_limit: 25, in_flight: 1, repeats: 1, modes: [production],
+         extra_args: ["--max_batch_size", "1", "--max_num_tokens", "1536"],
+         llm_api_options: {disable_overlap_scheduler: true}}
+      - {name: trt9b_fp8, format: fp8, engine: trtllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         restore_stop: true, setup_timeout_s: 1200, mem_fraction: 0.60, max_seq_len: 2048,
+         problem_limit: 50, in_flight: 16, repeats: 1, modes: [production],
+         extra_args: ["--max_batch_size", "32", "--max_num_tokens", "4096"],
+         llm_api_options: {quant_config: {quant_algo: "FP8"}}}

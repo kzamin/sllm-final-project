@@ -38,10 +38,12 @@ class Server:
                  mem_fraction: float = 0.92, setup_timeout: int = 1800, extra_args: list[str] | None = None,
                  speculative_config: dict | None = None, quantization: str | None = None,
                  max_num_batched_tokens: int | None = None, llm_api_options: dict | None = None,
-                 dtype: str = "bfloat16", enable_prefix_caching: bool = True) -> None:
+                 dtype: str = "bfloat16", enable_prefix_caching: bool = True,
+                 max_seq_len: int = 4096) -> None:
         self.engine, self.model, self.log_path = engine, model, log_path
         self.dtype = dtype
         self.enable_prefix_caching = bool(enable_prefix_caching)
+        self.max_seq_len = int(max_seq_len)
         self.max_num_seqs, self.mem_fraction, self.setup_timeout = max_num_seqs, mem_fraction, setup_timeout
         self.extra_args = [str(a) for a in (extra_args or [])]
         self.speculative_config, self.quantization = speculative_config, quantization
@@ -59,7 +61,7 @@ class Server:
         if self.engine == "vllm":
             pc_flag = "--enable-prefix-caching" if self.enable_prefix_caching else "--no-enable-prefix-caching"
             cmd = [VLLM_BIN, "serve", m, "--port", str(self.port), "--dtype", self.dtype,
-                   "--max-model-len", "4096", "--gpu-memory-utilization", str(self.mem_fraction),
+                   "--max-model-len", str(self.max_seq_len), "--gpu-memory-utilization", str(self.mem_fraction),
                    pc_flag, "--limit-mm-per-prompt", '{"image":0,"video":0}',
                    "--language-model-only"]
             if self.max_num_seqs:
@@ -74,7 +76,7 @@ class Server:
             return cmd + self.extra_args
         if self.engine == "sglang":
             return [SGLANG_PY, "-m", "sglang.launch_server", "--model-path", m, "--port", str(self.port),
-                    "--dtype", "bfloat16", "--context-length", "4096",
+                    "--dtype", "bfloat16", "--context-length", str(self.max_seq_len),
                     "--mem-fraction-static", str(min(self.mem_fraction, 0.88)), "--host", "127.0.0.1",
                     # This VM image has no nvcc, so FlashInfer cannot JIT-compile. Not an engine default.
                     "--attention-backend", "triton", "--sampling-backend", "pytorch"]
@@ -84,7 +86,7 @@ class Server:
             return ["docker", "run", "--rm", "--gpus", "all", "--ipc=host", "--network=host", *HF_MOUNT,
                     "--name", DOCKER_NAME[self.engine], SGLANG_IMAGE,
                     "python3", "-m", "sglang.launch_server", "--model-path", m, "--host", "127.0.0.1",
-                    "--port", str(self.port), "--dtype", "bfloat16", "--context-length", "4096",
+                    "--port", str(self.port), "--dtype", "bfloat16", "--context-length", str(self.max_seq_len),
                     *self.extra_args]
         if self.engine == "trtllm":
             opts: list[str] = []
@@ -97,7 +99,7 @@ class Server:
                     "--ulimit", "memlock=-1", "--ulimit", "stack=67108864", *HF_MOUNT, *opts,
                     "--name", DOCKER_NAME[self.engine], TRTLLM_IMAGE,
                     "trtllm-serve", m, "--port", str(self.port), "--host", "127.0.0.1",
-                    "--backend", "pytorch", "--max_seq_len", "4096",
+                    "--backend", "pytorch", "--max_seq_len", str(self.max_seq_len),
                     "--kv_cache_free_gpu_memory_fraction", str(self.mem_fraction),
                     *(["--extra_llm_api_options", "/opts/llm_api.yaml"] if self.llm_api_options else []),
                     *self.extra_args]
