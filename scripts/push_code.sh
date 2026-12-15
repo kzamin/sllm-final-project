@@ -18,7 +18,7 @@ echo "CODE_VERSION=$CODE_VERSION"
 if [[ "$REMOTE" == gs://* ]]; then
   # --exclude takes one regex; a repeated flag keeps only the last one.
   # Excluded objects already in the bucket are not deleted by this sync.
-  EXCLUDE='(^|.*/)\.env$|.*\.git/.*|.*__pycache__/.*|.*\.pytest_cache/.*|.*\.pyc$|.*\.venv/.*|(^|.*/)venv/.*|.*\.pdf$'
+  EXCLUDE='(^|.*/)\.env$|.*\.git/.*|.*__pycache__/.*|.*\.pytest_cache/.*|.*\.pyc$|.*\.venv/.*|(^|.*/)venv/.*|.*\.pdf$|^runs/.*|^user/.*|^deliverables/.*'
   gcloud storage rsync -r --delete-unmatched-destination-objects \
     --exclude="$EXCLUDE" \
     . "$REMOTE/code"
