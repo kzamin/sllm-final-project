@@ -275,13 +275,6 @@ jobs:
     prompt: fewshot_math
     n: 1
     temperature: 0.0
-  e13_eval_wc_lr1e6_m2500_zs:
-    stage: sample
-    model: e13_train_wc_1000_lr1e6_s0/final
-    problems: data/math2500.jsonl
-    prompt: zeroshot
-    n: 1
-    temperature: 0.0
   e13_train_se_1000_lr1e6_s0:
     stage: train
     model: t_small
@@ -295,12 +288,5 @@ jobs:
     model: e13_train_se_1000_lr1e6_s0/final
     problems: data/math2500.jsonl
     prompt: fewshot_math
-    n: 1
-    temperature: 0.0
-  e13_eval_se_lr1e6_m2500_zs:
-    stage: sample
-    model: e13_train_se_1000_lr1e6_s0/final
-    problems: data/math2500.jsonl
-    prompt: zeroshot
     n: 1
     temperature: 0.0
