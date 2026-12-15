@@ -537,3 +537,115 @@ def test_server_stop_without_docker(monkeypatch):
     monkeypatch.setattr(SV.subprocess, "run", fake_run)
     monkeypatch.setattr(SV.time, "sleep", lambda s: None)
     SV.Server("vllm", "m", Path("/tmp/x.log")).stop()  # must not raise
+
+
+# ---- Experiment 12 Part B: prefix caching toggle, n > 1 parallel sampling, /metrics hit rate -------------------
+
+def test_prefix_caching_toggle_and_log_fact(tmp_path):
+    log = tmp_path / "srv.log"
+    c_on = Server("vllm", "m", log, enable_prefix_caching=True).command()
+    c_off = Server("vllm", "m", log, enable_prefix_caching=False).command()
+    assert "--enable-prefix-caching" in c_on and "--no-enable-prefix-caching" not in c_on
+    assert "--no-enable-prefix-caching" in c_off and "--enable-prefix-caching" not in c_off
+    log.write_text("INFO: Prefix caching is not supported for hybrid Mamba layers; automatically disabled.\n")
+    facts = Server("vllm", "m", log, enable_prefix_caching=True).log_facts()
+    assert facts["prefix_cache_disabled_in_log"] is True
+
+
+def test_client_parallel_n_samples_and_prefix_hit_rate(tmp_path, monkeypatch):
+    seen_bodies = []
+
+    async def handler(request):
+        body = await request.json()
+        seen_bodies.append(body)
+        n = int(body.get("n", 1))
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        for idx in range(n):
+            ans = "2" if idx % 2 == 0 else "3"
+            payload = {"choices": [{"index": idx, "text": f"The final answer is ${ans}$. I hope it is correct."}]}
+            await resp.write(f"data: {json.dumps(payload)}\n\n".encode())
+            done_chunk = {"choices": [{"index": idx, "text": "", "finish_reason": "stop"}]}
+            await resp.write(f"data: {json.dumps(done_chunk)}\n\n".encode())
+        usage = {"choices": [], "usage": {"completion_tokens": 10 * n, "prompt_tokens": 20}}
+        await resp.write(f"data: {json.dumps(usage)}\n\n".encode())
+        await resp.write(b"data: [DONE]\n\n")
+        return resp
+
+    class FakeServer(Server):
+        def start(self):
+            self._pc_calls = 0
+            return 0.1
+
+        def stop(self):
+            pass
+
+        def log_facts(self):
+            return {"weights_gb": 3.6, "kv_cache_gb": 15.0, "prefix_cache_disabled_in_log": False}
+
+        def spec_counters(self):
+            return None
+
+        def prefix_counters(self):
+            self._pc_calls += 1
+            if not self.enable_prefix_caching:
+                return (0.0, 100.0 * self._pc_calls)
+            return (75.0 * self._pc_calls, 100.0 * self._pc_calls)
+
+        def counter(self, name):
+            return 0.0
+
+    port = 18770
+
+    async def serve():
+        app = web.Application()
+        app.router.add_post("/v1/completions", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(serve())
+    import threading
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+
+    monkeypatch.setattr(V, "Server", lambda *a, **k: _with_port(FakeServer(*a, **k), port))
+    monkeypatch.setattr(V, "ensure_gpu_free", lambda *a, **k: 0)
+    monkeypatch.setattr(V, "gpu_used_mib", lambda: 2000)
+    monkeypatch.setattr(V, "setup_image", lambda e: None)
+    monkeypatch.setattr(V, "engine_version", lambda e: "fake")
+
+    bench = [{"id": f"p{i}", "problem": f"q{i}", "answer": "2", "level": "Level 1"} for i in range(6)]
+    job = {
+        "models": {"2b": {"name": "m", "requests_per_problem": 1, "in_flight": 4}},
+        "variants": [
+            {"name": "pc_on_n4", "engine": "vllm", "models": ["2b"], "enable_prefix_caching": True,
+             "problem_limit": 4, "requests_per_problem": 1, "samples_per_request": 4, "modes": ["production"]},
+            {"name": "pc_off_n1", "engine": "vllm", "models": ["2b"], "enable_prefix_caching": False,
+             "problem_limit": 4, "requests_per_problem": 2, "samples_per_request": 1, "modes": ["production"]},
+        ],
+    }
+    root = tmp_path / "run"
+    results_path, errors_path = root / "results" / "bench.jsonl", root / "errors.jsonl"
+    from scripts.bench.common import prompts_for
+
+    V.run_variants(job, "e12_test", _Storage(), root, bench, ["w"] * 2, prompts_for, errors_path, results_path)
+    rows = {r["variant"]: r for r in (json.loads(l) for l in results_path.read_text().splitlines())}
+    r_on = rows["pc_on_n4"]
+    assert r_on["n_requests"] == 4 and r_on["n_answers"] == 16 and r_on["samples_per_request"] == 4
+    assert r_on["accuracy"] == 50.0  # half of the 4 parallel completions answered "2"
+    assert abs(r_on["prefix_cache_hit_rate"] - 0.75) < 1e-6 and r_on["enable_prefix_caching"] is True
+    assert r_on["preemptions"] == 0.0 and r_on["hard_failed_requests"] == 0
+    r_off = rows["pc_off_n1"]
+    assert r_off["n_requests"] == 8 and r_off["n_answers"] == 8 and r_off["enable_prefix_caching"] is False
+    assert r_off["prefix_cache_hit_rate"] == 0.0
+    assert any(b.get("n") == 4 for b in seen_bodies)
+    loop.call_soon_threadsafe(loop.stop)
+
+
+def test_exp12_serve_config_validates():
+    from sllm.config import job_plan, load_config
+
+    cfg = load_config("configs/exp12_serve.yaml")
+    bench_jobs = [name for stage, name in job_plan(cfg) if stage == "bench"]
+    assert bench_jobs == ["e12_serve_prefix", "e12_serve_batchn", "e12_serve_batched_tok"]

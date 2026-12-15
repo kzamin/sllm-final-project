@@ -42,26 +42,36 @@ def versions() -> dict:
 def summarise(cell: dict, results: list[dict], golds: list[str | None], wall: float, monitor: GpuMonitor,
               grade_answers: bool) -> dict:
     ok = [r for r in results if r.get("ok")]
+    n_answers = sum(int(r.get("n_samples", 1)) for r in ok)
     out_tok = sum(r.get("output_tokens") or 0 for r in ok)
     in_tok = sum(r.get("prompt_tokens") or 0 for r in ok)
     ttft = [r["ttft"] for r in ok if r.get("ttft") is not None]
     e2e = [r["e2e"] for r in ok if r.get("e2e") is not None]
     tpot = [(r["e2e"] - r["ttft"]) / (r["output_tokens"] - 1) for r in ok
             if r.get("ttft") is not None and (r.get("output_tokens") or 0) > 1]
-    row = {**cell, "n_requests": len(results), "failed_requests": len(results) - len(ok),
+    length_stops = sum(
+        sum(f == "length" for f in r["finishes"]) if r.get("finishes") else int(r.get("finish") == "length")
+        for r in ok
+    )
+    row = {**cell, "n_requests": len(results), "n_answers": n_answers, "failed_requests": len(results) - len(ok),
            "wall_seconds": wall, "output_tokens": out_tok,
            "output_tokens_per_s": out_tok / wall if wall else None,
            "total_tokens_per_s": (out_tok + in_tok) / wall if wall else None,
-           "answers_per_s": len(ok) / wall if wall else None,
-           "mean_output_tokens": out_tok / len(ok) if ok else None,
-           "share_stopped_by_length": sum(r.get("finish") == "length" for r in ok) / len(ok) if ok else None}
+           "answers_per_s": n_answers / wall if wall else None,
+           "mean_output_tokens": out_tok / n_answers if n_answers else None,
+           "share_stopped_by_length": length_stops / n_answers if n_answers else None}
     for name, vals in (("ttft", ttft), ("tpot", tpot), ("e2e", e2e)):
         for q in (50, 95, 99):
             row[f"{name}_p{q}"] = pct(vals, q)
     row.update(monitor.summary(wall, out_tok))
     if grade_answers:
-        correct = sum(grade(r["text"], g) for r, g in zip(results, golds) if r.get("ok") and g is not None)
-        row["accuracy"] = 100 * correct / len(ok) if ok else None  # of completed requests
+        correct = 0
+        for r, g in zip(results, golds):
+            if not r.get("ok") or g is None:
+                continue
+            texts = r.get("texts") or [r["text"]]
+            correct += sum(grade(t, g) for t in texts)
+        row["accuracy"] = 100 * correct / n_answers if n_answers else None  # of completed answers
         row["acc_basis"] = "completed"
         row["correct_answers_per_s"] = correct / wall if wall else None
         row["usd_per_1k_correct_answers"] = (USD_PER_HOUR * wall / 3600) / (correct / 1000) if correct else None

@@ -1,0 +1,117 @@
+# Experiment 12 (Part B): three simple, non-overlapping vLLM serving optimization stories on one L4.
+#   S1 (e12_serve_prefix): Automatic Prefix Caching ON vs OFF (records hit rate & hybrid-layer behavior).
+#   S2 (e12_serve_batchn): Parallel sampling (n > 1 copy-on-write KV sharing) vs repeated n = 1 requests.
+#   S3 (e12_serve_batched_tok): max_num_batched_tokens sweep (2048 vs 4096 vs 16384; TTFT vs decode tok/s).
+# Total budget: ~1.27 GPU-h (<= 1.3 GPU-h cap). Provisioning-agnostic; reuses data/bench250.jsonl.
+#
+# In-flight & format choices from Experiment 10:
+#   - 2B (e10_bench_wc): BF16 max_num_seqs=512, in_flight=256 (93% of 512 peak at 2,530 tok/s).
+#   - 9B (e10_bench_se_b live FP8): quantization=fp8, max_num_seqs_try=[256, 128], in_flight=128
+#     (770.7 steady tok/s; # EXP10_9B_FP8_BEST_LEVEL — confirm once e10_bench_se_b finishes).
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  fewshot_math1: minerva1
+  fewshot_math2: minerva2
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+models:
+  wc: Qwen/Qwen3.5-2B-Base
+  se: Qwen/Qwen3.5-9B-Base
+  t_small: Qwen/Qwen3.5-0.8B-Base
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # S1 (~0.40 GPU-h): Automatic Prefix Caching ON vs OFF
+  # ---------------------------------------------------------------------------
+  e12_serve_prefix:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 3600
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 256}
+      # EXP10_9B_FP8_BEST_LEVEL: 128 from live e10_bench_se_b FP8 production; adjust if final best differs
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 4, in_flight: 128}
+    variants:
+      - {name: prefix_on_2b, format: bf16, engine: vllm, models: ["2b"],
+         enable_prefix_caching: true, max_num_seqs: 512, max_num_batched_tokens: 0,
+         problem_limit: 150, repeats: 2, modes: [production]}
+      - {name: prefix_off_2b, format: bf16, engine: vllm, models: ["2b"],
+         enable_prefix_caching: false, max_num_seqs: 512, max_num_batched_tokens: 0,
+         problem_limit: 150, repeats: 2, modes: [production]}
+      - {name: prefix_on_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         enable_prefix_caching: true, max_num_seqs_try: {9b: [256, 128]}, max_num_batched_tokens: 2048,
+         problem_limit: 100, repeats: 1, modes: [production]}
+      - {name: prefix_off_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         enable_prefix_caching: false, max_num_seqs_try: {9b: [256, 128]}, max_num_batched_tokens: 2048,
+         problem_limit: 100, repeats: 1, modes: [production]}
+
+  # ---------------------------------------------------------------------------
+  # S2 (~0.42 GPU-h): Parallel Sampling (n > 1) vs Repeated n = 1 Requests
+  # ---------------------------------------------------------------------------
+  e12_serve_batchn:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 3600
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 256}
+      # EXP10_9B_FP8_BEST_LEVEL: 128 concurrent decode slots -> in_flight=18 for n=7 (18*7=126)
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 7, in_flight: 128}
+    variants:
+      - {name: n1_x4_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 100,
+         requests_per_problem: 4, samples_per_request: 1, in_flight: 256, repeats: 1, modes: [production]}
+      - {name: n4_x1_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 100,
+         requests_per_problem: 1, samples_per_request: 4, in_flight: 64, repeats: 1, modes: [production]}
+      - {name: n29_x1_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 100,
+         requests_per_problem: 1, samples_per_request: 29, in_flight: 16, repeats: 1, modes: [production]}
+      - {name: n1_x7_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256, 128]}, max_num_batched_tokens: 2048, problem_limit: 50,
+         requests_per_problem: 7, samples_per_request: 1, in_flight: 128, repeats: 1, modes: [production]}
+      - {name: n7_x1_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256, 128]}, max_num_batched_tokens: 2048, problem_limit: 50,
+         requests_per_problem: 1, samples_per_request: 7, in_flight: 18, repeats: 1, modes: [production]}
+
+  # ---------------------------------------------------------------------------
+  # S3 (~0.45 GPU-h): Chunked Prefill / max_num_batched_tokens Sweep (2048 vs 4096 vs 16384)
+  # ---------------------------------------------------------------------------
+  e12_serve_batched_tok:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 3600
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 256}
+      # EXP10_9B_FP8_BEST_LEVEL: 128
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 4, in_flight: 128}
+    variants:
+      - {name: bt2048_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 2048, problem_limit: 100, repeats: 1, modes: [production]}
+      - {name: bt4096_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 4096, problem_limit: 100, repeats: 1, modes: [production]}
+      - {name: bt16384_2b, format: bf16, engine: vllm, models: ["2b"],
+         max_num_seqs: 512, max_num_batched_tokens: 16384, problem_limit: 100, repeats: 1, modes: [production]}
+      - {name: bt2048_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256, 128]}, max_num_batched_tokens: 2048, problem_limit: 75, repeats: 1, modes: [production]}
+      - {name: bt4096_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256, 128]}, max_num_batched_tokens: 4096, problem_limit: 75, repeats: 1, modes: [production]}
+      - {name: bt16384_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256, 128]}, max_num_batched_tokens: 16384, problem_limit: 75, repeats: 1, modes: [production]}

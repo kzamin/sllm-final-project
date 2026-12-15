@@ -221,9 +221,14 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                 continue
             if variant.get("group") and (variant["group"], mkey) in group_ok:
                 continue
+            prob_lim = pick(variant, "problem_limit", mkey, None)
+            use_prompts = prompts[: int(prob_lim)] if prob_lim is not None else prompts
+            use_golds = golds[: int(prob_lim)] if prob_lim is not None else golds
             n_prod = int(pick(variant, "requests_per_problem", mkey, mcfg["requests_per_problem"]))
-            prod_prompts = [p for p in prompts for _ in range(n_prod)]
-            prod_golds = [g for g in golds for _ in range(n_prod)]
+            n_samp = int(pick(variant, "samples_per_request", mkey, 1))
+            enable_pc = bool(pick(variant, "enable_prefix_caching", mkey, True))
+            prod_prompts = [p for p in use_prompts for _ in range(n_prod)]
+            prod_golds = [g for g in use_golds for _ in range(n_prod)]
             flight = int(pick(variant, "in_flight", mkey, mcfg["in_flight"]))
             reps = int(variant.get("repeats", 1))
             modes = variant.get("modes", ["production", "greedy"])
@@ -305,7 +310,8 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                                      quantization=variant.get("quantization"),
                                      max_num_batched_tokens=pick(variant, "max_num_batched_tokens", mkey, None),
                                      llm_api_options=variant.get("llm_api_options"),
-                                     dtype=variant.get("dtype", "bfloat16"))
+                                     dtype=variant.get("dtype", "bfloat16"),
+                                     enable_prefix_caching=enable_pc)
                         srv.stop()
                         try:
                             load = srv.start()
@@ -345,10 +351,12 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                     else:
                         ps, gs = prod_prompts, prod_golds
                     spec0, pre0, hit0 = srv.spec_counters(), srv.prefix_counters(), srv.counter("num_preemptions")
+                    cell_n_samp = n_samp if mode == "production" else 1
                     with GpuMonitor() as mon:
                         res, wall = asyncio.run(run_requests(
                             srv.base_url, served, ps, fl, params, srv.extra_body(mode == "sweep"),
-                            seed_offset=100000 * rep, restore_stop=restore, deadline_s=deadline))
+                            seed_offset=100000 * rep, restore_stop=restore, deadline_s=deadline,
+                            n_samples=cell_n_samp))
                     spec1, pre1, hit1 = srv.spec_counters(), srv.prefix_counters(), srv.counter("num_preemptions")
                     hit = None
                     if pre0 and pre1 and pre1[1] > pre0[1]:
@@ -356,6 +364,7 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                     cell = {**key0, "engine": engine, "model_name": model, "gpu": "NVIDIA L4", "mode": mode,
                             "in_flight": fl, "repeat": rep, "engine_version": engine_version(engine),
                             "flags": srv.flags, "load_seconds": load, "prefix_cache_hit_rate": hit,
+                            "enable_prefix_caching": enable_pc, "samples_per_request": cell_n_samp,
                             "gpu_used_mib_before": used_before, "gpu_used_mib_after_load": after_load_mib,
                             "dtype": variant.get("dtype", "bfloat16"), "model_path": bucket_path,
                             "max_num_seqs": used_mns[0], "max_num_batched_tokens": pick(variant, "max_num_batched_tokens", mkey, None),
