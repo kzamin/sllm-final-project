@@ -1,0 +1,1152 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+% Tectonic is XeTeX, so IEEEtran's Times faces are requested in the
+% Unicode encoding, which has no bold. Force the classic T1 Times fonts,
+% which include bold, italic, and small caps.
+\usepackage[T1]{fontenc}
+
+% ---- Packages ----
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{microtype}
+\usepackage{etoolbox}
+\usepackage{pgfplots}
+\usepgfplotslibrary{groupplots}
+\pgfplotsset{compat=1.17}
+
+\hypersetup{hidelinks}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+% Framed prompt and exemplar blocks in the appendix.
+\newcommand{\promptbox}[1]{%
+  \par\smallskip\noindent
+  {\setlength{\fboxsep}{5pt}%
+  \fbox{%
+    \begin{minipage}{\dimexpr\columnwidth-2\fboxsep-2\fboxrule\relax}
+      \small\raggedright #1
+    \end{minipage}%
+  }}%
+  \par\smallskip
+}
+
+% Keep headings from breaking a word across lines.
+\makeatletter
+\pretocmd{\@sect}{\hyphenpenalty=\@M \exhyphenpenalty=\@M}{}{}
+\makeatother
+
+% ---- Color Palette for Plots ----
+\definecolor{barPrimary}{HTML}{257DE0}
+\definecolor{barSecondary}{HTML}{F47230}
+\definecolor{barNeutral}{HTML}{6E7781}
+\definecolor{barMuted}{HTML}{A6ADB5}
+
+\begin{document}
+
+% =======================================================
+%  TITLE & AUTHOR
+% =======================================================
+\title{Scaling Synthetic Data Generation with Small Language Models\\
+{\footnotesize COMS E6998 008: Scaling LLMs --- Final Project (Team T12), Columbia University, Fall 2026}\\
+{\footnotesize\url{https://github.com/kzamin/sllm-final-project}}}
+
+\author{
+  \IEEEauthorblockN{Arnav Mahajan}
+  \IEEEauthorblockA{\textit{Department of Computer Science, Columbia University}\\
+  New York, NY, USA \\
+  am6442@columbia.edu}
+}
+
+\maketitle
+% Conference mode puts the page number in the header, then clears that header.
+\pagestyle{plain}
+\thispagestyle{plain}
+
+% =======================================================
+%  ABSTRACT
+% =======================================================
+\begin{abstract}
+Synthetic data is widely used to distill smaller models~\cite{hinton2015distilling}, usually by sampling solutions from the strongest teacher available.
+This paper reproduces \textit{Smaller, Weaker, Yet Better}~\cite{bansal2024smaller}, which argues the opposite, and measures how to generate that data more efficiently.
+At a fixed inference FLOP budget, more samples from a weak-but-cheap (WC) generator can beat fewer samples from a strong-but-expensive (SE) generator.
+We repeat that comparison with Qwen 3.5 on one 24\,GB NVIDIA L4, fine-tuning a 0.8B student on MATH~\cite{hendrycks2021math} using data from a 2B generator and a 9B generator.
+On MATH-500~\cite{lightman2023verify}, the WC student reaches 28.6\% Pass@1, compared with 26.8\% for the SE student and 23.8\% with no fine-tuning.
+The training data follows the same pattern: WC solutions are $2.5\times$ more diverse, coverage is slightly higher, and the false-positive rate is higher.
+Of four serving engines on the same GPU, vLLM~\cite{kwon2023vllm} is the fastest, at 2{,}275 tokens/s on the 2B model, about $2\times$ SGLang.
+High-batch speculative decoding adds only 8\% on the 2B model and slows the 9B model by $3\times$--$5\times$.
+\end{abstract}
+
+% =======================================================
+%  I. INTRODUCTION
+% =======================================================
+\section{Introduction}
+
+Rejection-sampling fine-tuning (RFT) can be used to train SLMs on math by sampling candidate traces from a teacher, filtering on final-answer correctness, and fine-tuning a student on accepted solutions~\cite{zelikman2022star,yuan2023scaling}.
+Because generation dominates total compute, allocating that inference budget efficiently is central to scaling synthetic data generation / training pipelines.
+With the \textit{Test-Time Compute} theme as reference (applied to synthetic data), Bansal et al.~\cite{bansal2024smaller} match teachers by estimated inference FLOPs rather than sample count, showing on Gemma-2 (9B WC vs.\ 27B SE; Gemma-7B student) that WC data yields $+6\%$ coverage, $+125\%$ diversity, and $+5.8\%$ relative student Pass@1 on MATH despite a higher false-positive rate (FPR).
+
+In this paper, we ask two questions:
+\begin{enumerate}
+  \item \textbf{SLM Reproduction:} At a FLOP-matched budget on one 24\,GB GPU, do Bansal et al.'s data-quality and MATH-500 Pass@1 results transfer to smaller models (2B WC, 9B SE, 0.8B student) and a different model family (Qwen 3.5)?
+  \item \textbf{Systems Efficiency:} Since we pay in GPU-hours rather than theoretical FLOPs, how do serving engines (vLLM, TensorRT-LLM, SGLang, HuggingFace Transformers) and speculative decoding affect generation throughput on one L4 GPU?
+\end{enumerate}
+
+\textbf{Changes Since the Proposal.}
+Our October proposal scoped a Qwen3.5-4B student, GSM8K alongside MATH, an NVIDIA A10 GPU, and a generative-verifier filtering arm~\cite{zhang2024generative}.
+We made four adjustments: (1)~we focused solely on MATH / MATH-500 since baseline checks showed MATH was unsaturated; (2)~we ran on one GCP NVIDIA L4 (24\,GB); (3)~after our midpoint student (Qwen3-1.7B) beat the 2B teacher and degraded under SFT, we pivoted to Qwen3.5-0.8B so distillation had a clear teacher--student gap and full SFT fit in 24\,GB; and (4)~we replaced the verifier arm with an expanded systems study of four serving engines and speculative decoding.
+
+% [EXPANSION HOOK: Add roadmap paragraph & deeper motivation once Sections II-VI are expanded.]
+
+% =======================================================
+%  II. BACKGROUND
+% =======================================================
+\section{Background}
+\label{sec:background}
+
+\subsection{Rejection-Sampling Fine-Tuning and Compute-Optimal Sampling}
+Rejection-sampling fine-tuning (RFT) trains models by sampling multiple candidate solutions from a language model, filtering out traces whose final answer disagrees with the ground truth, and supervised fine-tuning (SFT) on the accepted traces.
+STaR~\cite{zelikman2022star} popularized this loop by iteratively sampling rationales, retaining correct solutions, and rationalizing wrong answers given the gold label, while Yuan et al.~\cite{yuan2023scaling} showed that scaling rejection sampling to collect diverse synthetic traces outperforms training on human-written solutions alone.
+From our discussions on Test-Time Compute in class, papers such as Snell et al.~\cite{snell2024testtime}, demonstrated that allocating additional inference compute at test time via parallel sampling or search can be more effective than scaling model parameters - comparable to our discussion below for data generation.
+
+Bansal et al.~\cite{bansal2024smaller} (\textit{Smaller, Weaker, Yet Better}) apply this test-time compute perspective offline to synthetic data generation and knowledge distillation, challenging the standard assumption that strong-but-expensive (SE) teachers are always best.
+Prior comparisons between weak-but-cheap (WC) and SE generators held sample count fixed rather than total compute.
+Bansal et al.\ instead match teachers at a fixed inference compute budget by approximating FLOPs per token as proportional to parameter count ($2N$), setting the sample ratio to $k_{\mathrm{WC}} / k_{\mathrm{SE}} \approx N_{\mathrm{SE}} / N_{\mathrm{WC}}$.
+In their open-weights study on MATH and GSM8K, they compare a Gemma-2 9B WC generator against a Gemma-2 27B SE generator at a $\sim 3:1$ ratio (e.g., 30 WC vs.\ 10 SE draws per problem for high sampling), filter on final-answer correctness, and fine-tune a Gemma-7B student (as well as self-improvement and weak-to-strong settings).
+They evaluate synthetic training pools along three metrics:
+\begin{itemize}
+  \item \textbf{Coverage:} the fraction of training problems with at least one accepted (correct final-answer) solution (i.e., Pass@$k$).
+  \item \textbf{Diversity:} the average number of unique correct solutions generated per problem.
+  \item \textbf{False Positive Rate (FPR):} the fraction of answer-correct solutions whose intermediate reasoning steps contain mathematical or logical errors.
+\end{itemize}
+They find that, at matched compute, WC data achieves higher coverage ($+6\%$) and diversity ($+125\%$) and improves student Pass@1 on MATH by $+5.8\%$ relative to SE, even though it carries a higher FPR ($+41\%$ relative).
+
+\subsection{Serving Engines and Speculative Decoding}
+While Bansal et al.~\cite{bansal2024smaller} measure compute in theoretical FLOPs, real synthetic data pipelines pay in GPU-hours, making the inference stack an important consideration as well for industry usage.
+We used HuggingFace transformers package directly as a control.
+Dedicated serving engines---such as vLLM~\cite{kwon2023vllm} (PagedAttention and continuous batching), SGLang~\cite{zheng2024sglang} (RadixAttention and structured execution), and TensorRT-LLM---manage KV-cache memory dynamically and pack concurrent requests to maximize aggregate output tokens per second.
+
+To further accelerate generation, speculative decoding~\cite{leviathan2023speculative} targets the memory-bandwidth bottleneck of autoregressive decoding at low batch sizes, where each generated token requires streaming all model weights from VRAM.
+A cheaper draft mechanism (a small draft model, N-gram lookup, or native multi-token prediction heads) proposes candidate tokens that the target model verifies in parallel in a single forward pass, preserving the exact target distribution.
+However, as analyzed in \textit{Speculative Decoding: Fact or Myth}~\cite{lin2026speculative}, these speedups shrink and can turn negative as batch size increases.
+At high concurrency---the regime used for bulk synthetic data generation---decoding becomes compute-bound, leaving little idle compute for verification, while draft or speculation state can compete with the KV cache on memory-constrained GPUs and reduce effective batch size.
+
+\subsection{Models and Benchmarks: Qwen 3.5 and Gemma}
+Bansal et al.~\cite{bansal2024smaller} used the Gemma model family for their open-weights experiments, pairing Gemma-2 9B and 27B teachers~\cite{gemma2_2024} (standard decoder-only transformers with grouped-query attention and interleaved local--global attention) with a Gemma-7B student~\cite{gemma2024}.
+To test whether these findings transfer to smaller models on a single 24\,GB GPU, all of our reproduction experiments use base checkpoints from the Qwen 3.5 family~\cite{qwen35}: Qwen3.5-0.8B-Base (0.75B parameters) as the student, Qwen3.5-2B-Base (1.88B) as the WC generator, and Qwen3.5-9B-Base (7.94B) as the SE generator.
+Architecturally, Qwen 3.5 differs from standard dense transformers like Gemma in two ways that directly affect our systems benchmarks: (1)~it uses a hybrid backbone combining standard full-attention layers with linear-attention (Gated-DeltaNet) layers, trading part of the growing KV cache for fixed-size recurrent state caches per sequence; and (2)~it includes native multi-token prediction (MTP) heads trained with the backbone, enabling self-speculative decoding without a separate draft model. 
+As we see later, some details of the Qwen 3.5 architecture may have affected our serving engine results.
+
+Training solutions are sampled from 1,000 problems of the Hendrycks MATH training split~\cite{hendrycks2021math}, and all downstream evaluations report greedy single-sample Pass@1 on MATH-500~\cite{lightman2023verify} using the Minerva 4-shot prompt~\cite{lewkowycz2022minerva} (we used 4-shot prompting as untuned student model struggled with 0 shot prompting when generating answers in correct format).
+
+% =======================================================
+%  III. TAXONOMY OF APPROACHES
+% =======================================================
+\section{Taxonomy of Approaches}
+\label{sec:taxonomy}
+
+Our project sits at the intersection of test-time compute allocation for synthetic data and systems-level inference optimization.
+Table~\ref{tab:taxonomy} organizes the literature we draw on into five categories spanning our project proposal and course themes.
+
+\begin{table}[!htbp]
+\caption{Taxonomy of Approaches for Scaling Synthetic Data Generation.}
+\label{tab:taxonomy}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}p{0.78in} Y Y@{}}
+\toprule
+\textbf{Category} & \textbf{Core Papers} & \textbf{Role Here} \\
+\midrule
+Compute-optimal sampling & Bansal et al.~\cite{bansal2024smaller}; Snell et al.~\cite{snell2024testtime} & Match inference compute, then compare WC and SE. \\
+\midrule
+Rejection sampling & STaR~\cite{zelikman2022star}; Yuan et al.~\cite{yuan2023scaling} & Keep traces with a correct final answer, then fine-tune. \\
+\midrule
+LLM-as-a-judge & MT-Bench~\cite{zheng2023judge}; Self-Rewarding LMs~\cite{yuan2024selfreward} & Blind audit of flawed proofs (FPR). \\
+\midrule
+Model architectures & Qwen 3.5~\cite{qwen35}; Gemma / Gemma 2~\cite{gemma2024,gemma2_2024} & 0.8B / 2B / 9B Qwen 3.5 on one L4; Gemma in~\cite{bansal2024smaller}. \\
+\midrule
+Serving and fast inference & vLLM~\cite{kwon2023vllm}; SGLang~\cite{zheng2024sglang}; speculative decoding~\cite{leviathan2023speculative,lin2026speculative} & Throughput of the generation stack on one GPU. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table*}[t]
+\caption{Comparison of Experimental Design: Bansal et al.~\cite{bansal2024smaller} vs.\ Our Single-GPU SLM Reproduction.}
+\label{tab:paper_vs_ours}
+\centering
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{1.05in} Y Y@{}}
+\toprule
+\textbf{Design Choice} & \textbf{Bansal et al.\ (2024)~\cite{bansal2024smaller}} & \textbf{This study (Qwen 3.5, one L4)} \\
+\midrule
+Generators (WC vs.\ SE) & Gemma-2 9B vs.\ 27B ($\sim 3:1$) & Qwen3.5-2B vs.\ 9B ($4.1:1$) \\
+Student & Gemma-7B & Qwen3.5-0.8B, full BF16 SFT \\
+Training data & $\sim 7{,}500$ MATH problems; 30 WC vs.\ 10 SE draws & 1{,}000 MATH problems; 29 WC vs.\ 7 SE draws \\
+Fine-tuning & Up to 24{,}000 steps, lr grid, best of 10 checkpoints & 1{,}000 steps, lr $10^{-5}$, final checkpoint, 4 seeds \\
+MATH-500 eval & Greedy Pass@1, zero-shot & Greedy Pass@1, Minerva 4-shot \\
+FPR judge & Gemini 1.5 Pro, plus a human check & Local \texttt{gpt-oss-20b}; human audit pending \\
+Systems budget & Theoretical FLOPs only & FLOPs, plus measured throughput on one L4 \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+In our experiments, we directly compare compute-matched rejection sampling (WC vs.\ SE against an untuned baseline), audit data quality with an LLM-as-a-Judge (following the original paper), evaluate alternative architectures, and benchmark serving systems and speculative decoding for data generation efficiency.
+
+% [EXPANSION HOOK: Add short paragraph walking through each category and how course weeks W05/W08/W09 connect to outside literature.]
+
+% =======================================================
+%  IV. COMPARATIVE ANALYSIS OF THE LITERATURE
+% =======================================================
+\section{Comparative Analysis of the Literature}
+\label{sec:literature}
+
+While several papers in our taxonomy share the goal of improving reasoning under compute constraints, they spend compute in different places.
+Snell et al.~\cite{snell2024testtime} allocate extra compute at \textit{test time} via parallel sampling or verifier-guided search, whereas Bansal et al.~\cite{bansal2024smaller} spend compute offline to build a synthetic training corpus for single-sample student inference.
+STaR~\cite{zelikman2022star} bootstraps a single model iteratively, and Yuan et al.~\cite{yuan2023scaling} scale rejection sampling without holding total generator FLOPs fixed across model sizes.
+On the systems side, vLLM~\cite{kwon2023vllm} and SGLang~\cite{zheng2024sglang} optimize KV-cache utilization and continuous batching, while speculative decoding~\cite{leviathan2023speculative} accelerates memory-bound decoding at small batch sizes but faces diminishing or negative returns as batch size grows.
+
+Table~\ref{tab:paper_vs_ours} compares the experimental design of Bansal et al.~\cite{bansal2024smaller} with our single-GPU Qwen 3.5 reproduction.
+The original paper did not release its training codebase (potentially leading to gaps in training setup) and operated at larger model and data scales. Our setup differs in those details and model family, parameter ratio ($4.1:1$ vs.\ $\sim 3:1$), dataset size (1,000 vs.\ $\sim 7,500$ problems), evaluation prompting, and FPR judge.
+
+% [EXPANSION HOOK: Add full multi-paper comparative table covering all 8-10 core papers across assumptions, metrics, and limitations.]
+
+% =======================================================
+%  V. EXPERIMENTAL COMPARISON
+% =======================================================
+\section{Experimental Comparison}
+\label{sec:experiments}
+
+\subsection{Common Experimental Setup}
+
+\noindent\textbf{Hardware}
+\begin{itemize}
+  \item $1\times$ NVIDIA L4 GPU (24\,GB VRAM, GCP \texttt{g2-standard-8}).
+  \item Total compute: $\sim 80+$ GPU-hours across 15 experiments.
+\end{itemize}
+
+\noindent\textbf{Software Environment}
+\begin{itemize}
+  \item Python 3.12 with HuggingFace Transformers and TRL for full BF16 supervised fine-tuning.
+  \item Serving engines: vLLM, SGLang, TensorRT-LLM, and HuggingFace Transformers.
+  \item \texttt{math-verify} for answer grading and Weights \& Biases for experiment tracking.
+\end{itemize}
+
+\noindent\textbf{Implementation}
+\begin{itemize}
+  \item \textbf{Sampling:} Teachers sample from 1,000 MATH training problems using the Minerva 4-shot prompt (Appendix~\ref{app:prompts}; temp 0.7, top-$k=3$, max 1,024 tokens).
+  \item \textbf{Training:} Full BF16 SFT of the 0.8B student for 1,000 steps (effective batch 16, cosine lr $10^{-5}$) averaged across 4 seeds.
+  \item \textbf{Evaluation:} Greedy single-sample Pass@1 on MATH-500 (Minerva 4-shot, vLLM BF16).
+\end{itemize}
+
+\subsection{Model Selection}
+To verify that the benchmark was unsaturated and that distillation could meaningfully improve the student, we evaluated candidate base checkpoints on MATH-500 (4-shot greedy Pass@1) in the midpoint-check-in (Table~\ref{tab:saturation}).
+The initally selected student, Qwen3-1.7B, already scored 42.6\%---higher than our Qwen3.5-2B WC teacher (36.0\%)---and preliminary SFT runs showed degraded performance.
+We therefore pivoted to Qwen3.5-0.8B (23.8\%) as the final student, establishing a clean capability hierarchy ($23.8\% < 36.0\% < 54.0\%$) within a single model family.
+
+\begin{table}[!htbp]
+\caption{Baseline Saturation Check on MATH-500 (4-Shot Greedy, Pass@1).}
+\label{tab:saturation}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llc@{}}
+\toprule
+\textbf{Model} & \textbf{Role} & \textbf{Pass@1} \\
+\midrule
+Qwen3.5-0.8B & Final student & 23.8\% \\
+Qwen3.5-2B & WC teacher & 36.0\% \\
+Qwen3-1.7B & Dropped student & 42.6\% \\
+Qwen3.5-9B & SE teacher & 54.0\% \\
+Qwen3.5-4B & Unused candidate & 54.2\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Sampling Pools and FPR}
+Matching parameter-count FLOPs ($7.94\text{B} / 1.88\text{B} = 4.22$) yields roughly 29 samples per problem for WC and 7 for SE ($4.14:1$) across 1,000 MATH training problems (Table~\ref{tab:pools}).
+Although SE achieves a substantially higher per-sample acceptance rate (46.9\% vs.\ 28.7\%), WC's $4.1\times$ sample budget produces $2.5\times$ as many accepted training rows (8,322 vs.\ 3,282).
+At a fixed 1,000 training steps of batch size 16 (16,000 training items), the student sees roughly 1.9 passes over WC data and 4.9 passes over SE data.
+
+\begin{table}[!htbp]
+\caption{Generated Training Pools Across 1,000 MATH Problems (FLOP Ratio 4.1:1).}
+\label{tab:pools}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Generator} & \textbf{Draws} & \textbf{Total} & \textbf{Accept} & \textbf{Rows} \\
+\midrule
+WC (Qwen3.5-2B) & 29 & 29,000 & 28.7\% & 8,322 \\
+SE (Qwen3.5-9B) & 7 & 7,000 & 46.9\% & 3,282 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}
+  % Shared legend centered above both panels
+  \node[anchor=south, font=\scriptsize] at (6.7, 2.85) {%
+    \textcolor{barPrimary}{\rule[2.2pt]{12pt}{1.5pt}}\hspace{3pt}WC (Qwen3.5-2B, $k{=}1\text{--}29$)%
+    \hspace{16pt}%
+    \textcolor{barSecondary}{\rule[2.2pt]{12pt}{1.5pt}}\hspace{3pt}SE (Qwen3.5-9B, $k{=}1\text{--}7$)%
+  };
+
+  % Left panel: Coverage
+  \begin{axis}[
+    at={(0,0)},
+    width=6.8cm, height=3.6cm,
+    title={\footnotesize\textbf{Coverage (\% of Problems Solved)}},
+    xlabel={\scriptsize Sampling compute budget (SE-equivalent draws)},
+    ylabel={\scriptsize Coverage (\%)},
+    xmin=0, xmax=7.8, ymin=20, ymax=82,
+    xtick={1,2,3,4,5,6,7},
+    xticklabels={$1\times$,$2\times$,$3\times$,$4\times$,$5\times$,$6\times$,$7\times$},
+    ytick={20,40,60,80},
+    tick label style={font=\scriptsize},
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+    clip=false,
+  ]
+    % WC (2B): x = k * 1.88 / 7.94
+    \addplot[color=barPrimary, line width=1.5pt, mark=*, mark size=1.4pt, mark indices={4,8,12,17,21,25,29}] coordinates {
+      (0.24,28.70) (0.47,39.46) (0.71,45.57) (0.95,49.72) (1.18,52.81)
+      (1.42,55.25) (1.66,57.25) (1.89,58.93) (2.13,60.38) (2.37,61.65)
+      (2.60,62.76) (2.84,63.76) (3.08,64.67) (3.31,65.49) (3.55,66.24)
+      (3.79,66.93) (4.03,67.57) (4.26,68.16) (4.50,68.71) (4.74,69.23)
+      (4.97,69.72) (5.21,70.18) (5.45,70.61) (5.68,71.02) (5.92,71.41)
+      (6.16,71.78) (6.39,72.14) (6.63,72.48) (6.87,72.80)
+    };
+    % SE (9B): x = k
+    \addplot[color=barSecondary, line width=1.5pt, mark=square*, mark size=1.5pt] coordinates {
+      (1,46.89) (2,57.82) (3,63.09) (4,66.38) (5,68.70) (6,70.43) (7,71.80)
+    };
+    \node[font=\scriptsize\bfseries, text=barPrimary, anchor=south west] at (axis cs:6.87,73.5) {72.8\%};
+    \node[font=\scriptsize\bfseries, text=barSecondary, anchor=north west] at (axis cs:7.0,70.5) {71.8\%};
+  \end{axis}
+
+  % Right panel: Diversity
+  \begin{axis}[
+    at={(7.6cm,0)},
+    width=6.8cm, height=3.6cm,
+    title={\footnotesize\textbf{Diversity (Unique Correct Solutions / Problem)}},
+    xlabel={\scriptsize Sampling compute budget (SE-equivalent draws)},
+    ylabel={\scriptsize Unique solutions},
+    xmin=0, xmax=7.8, ymin=0, ymax=9.5,
+    xtick={1,2,3,4,5,6,7},
+    xticklabels={$1\times$,$2\times$,$3\times$,$4\times$,$5\times$,$6\times$,$7\times$},
+    ytick={0,2,4,6,8},
+    tick label style={font=\scriptsize},
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+    clip=false,
+  ]
+    % WC (2B)
+    \addplot[color=barPrimary, line width=1.5pt, mark=*, mark size=1.4pt, mark indices={4,8,12,17,21,25,29}] coordinates {
+      (0.24,0.277) (0.47,0.574) (0.71,0.845) (0.95,1.135) (1.18,1.432)
+      (1.42,1.726) (1.66,2.017) (1.89,2.316) (2.13,2.601) (2.37,2.870)
+      (2.60,3.159) (2.84,3.445) (3.08,3.725) (3.31,4.008) (3.55,4.300)
+      (3.79,4.589) (4.03,4.874) (4.26,5.148) (4.50,5.440) (4.74,5.713)
+      (4.97,5.984) (5.21,6.262) (5.45,6.543) (5.68,6.818) (5.92,7.079)
+      (6.16,7.366) (6.39,7.636) (6.63,7.933) (6.87,8.201)
+    };
+    % SE (9B)
+    \addplot[color=barSecondary, line width=1.5pt, mark=square*, mark size=1.5pt] coordinates {
+      (1,0.480) (2,0.956) (3,1.426) (4,1.895) (5,2.351) (6,2.807) (7,3.269)
+    };
+    \node[font=\scriptsize\bfseries, text=barPrimary, anchor=west] at (axis cs:6.98,8.25) {8.20};
+    \node[font=\scriptsize\bfseries, text=barSecondary, anchor=west] at (axis cs:7.08,3.27) {3.27};
+  \end{axis}
+\end{tikzpicture}
+\caption{Coverage and solution diversity across 1,000 MATH training problems as sampling compute scales from $1\times$ to $7\times$ SE-equivalent draws ($1\times \approx 1$ SE draw or $4$ WC draws; $7\times = 7$ SE vs.\ $29$ WC draws). At matched FLOPs, WC slightly edges out SE on coverage (72.8\% vs.\ 71.8\%) while producing $2.5\times$ more unique correct solutions per problem (8.20 vs.\ 3.27).}
+\label{fig:coverage_diversity}
+\end{figure*}
+
+Because we only check final answers, flawed proofs that arrive at the right answer (either through guessing or incorrect steps) can enter the training dataset.
+To measure this ratio (as per the paper), we sampled 500 accepted solutions per generator (100 per MATH difficulty level 1--5) alongside 100 known-wrong control solutions, hid model identities, and ran a local 20B LLM judge (\texttt{gpt-oss-20b}; prompt in Appendix~\ref{app:judge}) for 3 passes at temperature 1.0 to verify each step.
+The judge caught 100/100 known-wrong controls, giving us confidence in our approach. We therefore treat the FPR figures as comparative estimates under one automated judge (for context, the original paper uses Gemini 1.5 Pro).
+
+\subsection{Synthetic Data Quality}
+We first look at the quality of the synthetic training pools from our two Qwen 3.5 teachers across the 1,000 MATH training problems (Fig.~\ref{fig:coverage_diversity} and Table~\ref{tab:data_quality}).
+At matched inference FLOPs, the 2B WC generator solves 72.8\% of the problems, slightly ahead of the 9B SE generator at 71.8\% ($+1.4\%$ relative).
+The biggest difference is solution diversity: WC produces 8.20 distinct correct solutions per problem versus 3.27 for SE, driven by its $4.1\times$ larger sample budget.
+However, this volume comes with noisier reasoning: WC has a higher false-positive rate (FPR) of 17.2\% versus 11.2\% for SE, suggesting that while the diversity and coverage goes up from these weak samples, the quality of data is degraded with flawed proofs and reasoning traces.
+It would be valuable to explore further FPR results scale downstream to student model accuracy.
+
+\begin{table}[!htbp]
+\caption{Synthetic Pool Quality on 1,000 MATH Problems (Ours vs.\ Bansal et al.~\cite{bansal2024smaller}).}
+\label{tab:data_quality}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Metric} & \textbf{WC (2B)} & \textbf{SE (9B)} & \textbf{Ours (Rel.)} & \textbf{Paper (Rel.)} \\
+\midrule
+Coverage & 72.8\% & 71.8\% & $+1.4\%$ & $+6.0\%$ \\
+Diversity & 8.20 & 3.27 & $+151\%$ & $+125\%$ \\
+Train FPR & 17.2\% & 11.2\% & $+54\%$ & $+41\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All three metrics mostly follow the direction Bansal et al.~\cite{bansal2024smaller} (Table~\ref{tab:data_quality}), but there are some interesting magnitude shifts:
+\begin{itemize}
+  \item \textbf{Larger diversity and FPR gaps:} Our compute ratio is wider ($4.1:1$ vs.\ $\sim 3:1$), giving WC proportionally more draws per problem. Extra draws naturally boost diversity ($+151\%$ vs.\ $+125\%$) while also raising the chance of false positives ($+54\%$ vs.\ $+41\%$). Changes in our setup such as using a local GPT OSS 20B instead of Gemini 1.5 Pro may also lead to changes in FPR results.
+  \item \textbf{Smaller coverage gap:} Our coverage gain is tighter ($+1.4\%$ vs.\ $+6.0\%$). Because our 2B teacher trails the 9B teacher by 18 points on MATH-500 (36.0\% vs.\ 54.0\%), it likely hits a capability ceiling on the hardest Level 4--5 problems that extra sampling cannot fully close.
+\end{itemize}
+
+\subsection{Student Accuracy on MATH-500}
+We next evaluate whether these pool differences translate into better student accuracy on MATH-500 (4-shot greedy Pass@1, averaged over 4 seeds; Fig.~\ref{fig:student_acc} and Table~\ref{tab:student_acc}).
+Fine-tuning the Qwen3.5-0.8B student on either pool clearly improves over the untuned baseline (23.8\%): the SE-trained student averages 26.8\% ($+12.6\%$ relative), while the WC-trained student averages 28.6\% ($+20.2\%$ relative).
+Comparing the two trained arms, WC beats SE by $+1.7$ percentage points ($+6.3\%$ relative), and all four WC seeds score higher than all four SE seeds.
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+  \begin{axis}[
+    ybar, bar shift=0pt, width=6.6cm, height=3.6cm, bar width=20pt,
+    ylabel={\scriptsize MATH-500 Pass@1 (\%)},
+    ymin=20, ymax=32,
+    symbolic x coords={Untuned, SE (9B data), WC (2B data)},
+    xtick={Untuned, SE (9B data), WC (2B data)},
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=south, yshift=1pt},
+    enlarge x limits=0.28,
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barMuted!80, draw=none] coordinates {(Untuned,23.8)};
+    \addplot[fill=barSecondary!85, draw=none] coordinates {(SE (9B data),26.8)};
+    \addplot[fill=barPrimary!85, draw=none] coordinates {(WC (2B data),28.6)};
+  \end{axis}
+\end{tikzpicture}
+\caption{Qwen3.5-0.8B student MATH-500 accuracy (4-shot greedy Pass@1, mean of 4 seeds).}
+\label{fig:student_acc}
+\end{figure}
+
+\begin{table}[!htbp]
+\caption{Qwen3.5-0.8B Student Accuracy on MATH-500 (4-Shot Greedy Pass@1, 4 Seeds).}
+\label{tab:student_acc}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Student Model} & \textbf{Mean Pass@1} & \textbf{Seed Range} & \textbf{vs.\ Untuned} \\
+\midrule
+Untuned (0.8B) & 23.8\% & --- & --- \\
+SE-trained (9B data) & 26.8\% & 26.2--27.4\% & $+3.0$ pts \\
+WC-trained (2B data) & \textbf{28.6\%} & 27.6--29.8\% & \textbf{$+4.8$ pts} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Our $+6.3\%$ relative WC-over-SE gain closely matches Bansal et al.'s $+5.8\%$ relative gain on Gemma-7B, suggesting that higher solution diversity still outweighs higher training FPR even applied to such a small student model at 0.8B.
+We hypothesize two reasons why our results differ in setup and statistical certainty from the original paper:
+\begin{itemize}
+  \item \textbf{Training scale and pass count:} There was no public codebase for the paper so we needed to estimate training details from paper the paper.
+  Likewise, we operated on a subset of compute with only 1000 MATH problems in the training set instead of 7500 problems and 1000 training steps vs up to 240w00 steps in the paper.
+  At 1,000 steps, the student sees SE's smaller pool 4.9 times versus 1.9 times for WC, which may mildly overfit SE or leave WC undertrained.
+  \item \textbf{Model scale and prompting:} Our 0.8B base student requires 4-shot Minerva prompting to format boxed answers reliably (unlike Gemma-7B zero-shot), shifting both baseline accuracy and SFT headroom (Fig.~\ref{fig:shots_sweep}).
+\end{itemize}
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+  \begin{axis}[
+    ybar=2pt, width=7.4cm, height=4.0cm, bar width=7pt,
+    title={\footnotesize\textbf{Qwen3.5-0.8B MATH-500 Accuracy by Prompt Shots}},
+    title style={yshift=11pt},
+    ylabel={\scriptsize MATH-500 Pass@1 (\%)},
+    ymin=0, ymax=38,
+    symbolic x coords={0-shot, 1-shot, 2-shot, 4-shot},
+    xtick=data,
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\tiny, rotate=90, anchor=west, xshift=1pt},
+    enlarge x limits=0.18,
+    legend columns=3,
+    legend style={at={(0.5,1.02)}, anchor=south, font=\scriptsize, draw=none, fill=none, /tikz/every even column/.append style={column sep=6pt}},
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barMuted!85, draw=none] coordinates {(0-shot,3.2) (1-shot,12.0) (2-shot,23.4) (4-shot,23.8)};
+    \addplot[fill=barSecondary!85, draw=none] coordinates {(0-shot,26.1) (1-shot,26.2) (2-shot,27.7) (4-shot,26.8)};
+    \addplot[fill=barPrimary!85, draw=none] coordinates {(0-shot,25.6) (1-shot,28.0) (2-shot,27.8) (4-shot,28.6)};
+    \legend{Untuned, SE (9B data), WC (2B data)}
+  \end{axis}
+\end{tikzpicture}
+\caption{Qwen3.5-0.8B MATH-500 Pass@1 across 0-, 1-, 2-, and 4-shot prompts (mean of 3--4 seeds).}
+\label{fig:shots_sweep}
+\end{figure}
+
+% =======================================================
+%  VI. DATA GENERATION OPTIMIZATION EXPLORATION
+% =======================================================
+\section{Generation Optimization Exploration}
+\label{sec:optimization}
+
+While Bansal et al.~\cite{bansal2024smaller} measure compute in theoretical FLOPs, real synthetic data pipelines pay in GPU-hours.
+To understand how to generate our training datasets as cheaply and quickly as possible in a resource constrained setting (one 24\,GB NVIDIA L4), we systematically explore four inference levers: serving engines (including concurrency), prefix caching, speculative decoding, and quantization.
+
+\subsection{Serving Engines}
+We first benchmarked four serving engines in BF16 on our 4-shot MATH sampling workload (Fig.~\ref{fig:engines}).
+vLLM leads cleanly on both models, reaching 2,275 tok/s on 2B and 275 tok/s on 9B.
+HuggingFace Transformers (our control) with static batching is $8\times$--$19\times$ slower (117 and 36 tok/s) because each batch waits for its longest sequence to finish.
+TensorRT-LLM becomes close to vLLM, reaching 1,720 tok/s on 2B (at 128 in-flight), but runs out of memory (OOM) loading the 9B model on a 24\,GB card.
+SGLang trails vLLM at 1,060 tok/s on 2B and 88 tok/s on 9B. The gap between SGLang and vLLM is likely due to Qwen's Gated-DeltaNet state cache capping concurrency. Even after tuning recurrent state to BF16 and disabling the radix cache, a $\sim 2\times$ gap remains.
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+  \begin{axis}[
+    xbar, width=5.8cm, height=2.9cm, bar width=6.5pt,
+    title={\footnotesize\textbf{2B generator (BF16)}},
+    xlabel={\scriptsize Output throughput (tok/s)},
+    xmin=0, xmax=3000,
+    ytick={1,2,3,4},
+    yticklabels={HF, SGLang, TensorRT-LLM, vLLM},
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=west},
+    enlarge y limits=0.18,
+    axis x line*=bottom, axis y line*=left,
+    xmajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barPrimary!85, draw=none] coordinates {(117,1) (1060,2) (1720,3) (2275,4)};
+  \end{axis}
+\end{tikzpicture}
+
+\vspace{4pt}
+\begin{tikzpicture}
+  \begin{axis}[
+    xbar, width=5.8cm, height=2.9cm, bar width=6.5pt,
+    title={\footnotesize\textbf{9B generator (BF16)}},
+    xlabel={\scriptsize Output throughput (tok/s)},
+    xmin=0, xmax=380,
+    ytick={1,2,3,4},
+    yticklabels={HF, SGLang, TensorRT-LLM, vLLM},
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=west},
+    enlarge y limits=0.18,
+    axis x line*=bottom, axis y line*=left,
+    xmajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barSecondary!85, draw=none, point meta=explicit symbolic] coordinates {
+      (36,1) [36] (88,2) [88] (0,3) [OOM] (275,4) [275]};
+  \end{axis}
+\end{tikzpicture}
+\caption{Best measured BF16 throughput across serving engines on one L4. vLLM is fastest on both generators.}
+\label{fig:engines}
+\end{figure}
+
+Overall, it seems like vLLM is the best serving engine for this particular usecase. Given the gap between these results, this motivates the need to do usecase
+specific benchmarking on serving engines to ensure GPU-hour usage is minimized (Table~\ref{tab:engine_hours}). 
+
+\begin{table}[!htbp]
+\centering
+\refstepcounter{table}\label{tab:engine_hours}
+{\normalfont\footnotesize TABLE~\thetable\par}
+\vspace{0.45em}
+\footnotesize
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Engine} & \textbf{2B pool} & \textbf{9B pool} \\
+\midrule
+vLLM & \textbf{1.0 h} & \textbf{1.8 h} \\
+TensorRT-LLM & 1.3 h & OOM \\
+SGLang & 2.2 h & 5.7 h \\
+HF Transformers & 19.6 h & 13.8 h \\
+\bottomrule
+\end{tabular}
+\par\vspace{0.35em}
+{\normalfont\footnotesize Estimated GPU-hours on one L4 to generate the student training pools, from the best measured BF16 rates above.\par}
+\end{table}
+
+\textbf{Concurrency.}
+We also swept the number of requests in flight in vLLM from 16 to 512 (Fig.~\ref{fig:inflight_tradeoff}).
+Decoding is memory-bandwidth-bound at small batches, so more concurrent requests raise utilization at the cost of per-request latency: throughput rises $3.6\times$ (758 to 2,717 tok/s) while median end-to-end request latency climbs $9.3\times$ (4.0 to 37.2\,s; median time-per-output-token rises from 21 to 199\,ms) and p95 time-to-first-token (TTFT) grows from 0.2\,s to 9.4\,s.
+Returns diminish past 256 in flight: going to 512 adds only 7\% throughput but nearly doubles median latency (19.1 to 37.2\,s).
+Given that synthetic / offline data generation is latency-insensitive, we aim to maximize throughput over latency.
+Across engines, vLLM and TensorRT-LLM are tied at 1 request in flight (62 vs.\ 63 tok/s) and SGLang is close behind (47 tok/s), but vLLM keeps scaling to 256 in flight while SGLang flattens early.
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+  \begin{groupplot}[
+    group style={group size=1 by 2, vertical sep=0.5cm,
+                 x descriptions at=edge bottom, ylabels at=edge left},
+    width=6.2cm, height=2.5cm,
+    symbolic x coords={16,32,64,128,256,512},
+    xtick=data,
+    ymin=0,
+    tick label style={font=\scriptsize},
+    label style={font=\scriptsize},
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \nextgroupplot[ylabel={tok/s}, ymax=3200, ytick={0,1000,2000,3000}]
+    \addplot[color=barPrimary, line width=1.4pt, mark=*, mark size=1.8pt] coordinates {
+      (16,758) (32,1135) (64,1512) (128,2132) (256,2530) (512,2717)
+    };
+    \nextgroupplot[xlabel={Requests in flight}, ylabel={Latency (s)}, ymax=44, ytick={0,20,40},
+      legend style={at={(0.03,0.97)}, anchor=north west, font=\tiny, draw=none, fill=none},
+      legend cell align=left]
+    \addplot[color=barSecondary, line width=1.4pt, mark=square*, mark size=1.8pt] coordinates {
+      (16,4.0) (32,5.1) (64,6.3) (128,10.9) (256,19.1) (512,37.2)
+    };
+    \addplot[color=barNeutral, line width=1.4pt, dashed, mark=triangle*, mark size=2.0pt] coordinates {
+      (16,0.21) (32,0.43) (64,0.95) (128,1.79) (256,3.85) (512,9.37)
+    };
+    \legend{Median request latency, p95 TTFT}
+  \end{groupplot}
+\end{tikzpicture}
+\caption{Throughput and latency in vLLM (2B BF16) from 16 to 512 requests in flight. Throughput rises $3.6\times$ while median end-to-end request latency rises $9.3\times$ and p95 time to first token grows from 0.2\,s to 9.4\,s.}
+\label{fig:inflight_tradeoff}
+\end{figure}
+
+\subsection{Automatic Prefix Caching}
+Every request in our workload starts with the same 4-shot Minerva prompt, so roughly 70\% of the input tokens are identical across requests.
+vLLM's automatic prefix caching lets requests reuse the work already done for that shared prefix instead of recomputing it each time.
+We compared it off and on (Fig.~\ref{fig:prefix_cache}), on the 2B model in BF16 and the 9B model in FP8.
+
+With caching on, about 71--74\% of prompt tokens came from the cache.
+Throughput rose by 37\% on 2B (1,756 to 2,407 tok/s) and by 47\% on 9B (516 to 760 tok/s), and the 95th-percentile time to first token fell by $3.5\times$ and $4.9\times$ (15.1 to 4.4\,s and 28.1 to 5.7\,s).
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+  \begin{axis}[
+    ybar, width=6.6cm, height=3.2cm, bar width=14pt,
+    title={\footnotesize\textbf{Output Throughput (tok/s)}},
+    title style={yshift=11pt},
+    ylabel={\scriptsize tok/s},
+    ymin=0, ymax=3000,
+    symbolic x coords={2B BF16, 9B FP8},
+    xtick=data,
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=south, yshift=1pt},
+    enlarge x limits=0.45,
+    legend columns=2,
+    legend style={at={(0.5,1.02)}, anchor=south, font=\scriptsize, draw=none, fill=none, /tikz/every even column/.append style={column sep=8pt}},
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barMuted!85, draw=none] coordinates {(2B BF16,1756) (9B FP8,516)};
+    \addplot[fill=barPrimary!85, draw=none] coordinates {(2B BF16,2407) (9B FP8,760)};
+    \legend{Cache OFF, Cache ON}
+  \end{axis}
+\end{tikzpicture}
+
+\vspace{4pt}
+\begin{tikzpicture}
+  \begin{axis}[
+    ybar, width=6.6cm, height=3.1cm, bar width=14pt,
+    title={\footnotesize\textbf{Tail Prefill Latency: p95 TTFT (s)}},
+    title style={yshift=11pt},
+    ylabel={\scriptsize Seconds (lower is better)},
+    ymin=0, ymax=35,
+    symbolic x coords={2B BF16, 9B FP8},
+    xtick=data,
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=south, yshift=1pt},
+    enlarge x limits=0.45,
+    legend columns=2,
+    legend style={at={(0.5,1.02)}, anchor=south, font=\scriptsize, draw=none, fill=none, /tikz/every even column/.append style={column sep=8pt}},
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barMuted!85, draw=none] coordinates {(2B BF16,15.1) (9B FP8,28.1)};
+    \addplot[fill=barSecondary!85, draw=none] coordinates {(2B BF16,4.4) (9B FP8,5.7)};
+    \legend{Cache OFF, Cache ON}
+  \end{axis}
+\end{tikzpicture}
+\caption{vLLM Automatic Prefix Caching (OFF vs.\ ON) on shared 4-shot prompts (2B BF16 at 256 in-flight; 9B FP8 at 128 in-flight). Prefix caching increases throughput by 37--47\% and slashes p95 TTFT by $3.5\times$--$4.9\times$.}
+\label{fig:prefix_cache}
+\end{figure}
+
+\subsection{Speculative Decoding}
+We tested three speculative-decoding setups in vLLM: Qwen 3.5's built-in multi-token-prediction heads (MTP-1 and MTP-2, which predict one and two tokens ahead) and 3-token N-gram lookup.
+We also tried a separate Qwen3.5-0.8B draft model, but it did not run: vLLM 0.33 could not initialize the state of Qwen 3.5's hybrid Gated-DeltaNet layers for a standalone draft.
+
+\begin{table}[!htbp]
+\caption{Draft-Token Acceptance Rate and Tokens Accepted per Step.}
+\label{tab:spec_accept}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+& \multicolumn{2}{c}{\textbf{2B (256 in flight)}} & \multicolumn{2}{c}{\textbf{9B (32 in flight)}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+\textbf{Method} & \textbf{Accept.} & \textbf{Tok./step} & \textbf{Accept.} & \textbf{Tok./step} \\
+\midrule
+MTP-1 & 90.1\% & 1.90 & 93.0\% & 1.93 \\
+MTP-2 & 68.9\% & 2.38 & 76.0\% & 2.52 \\
+N-gram (3) & 16.2\% & 1.49 & 12.4\% & 1.37 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At production batch sizes, speculation did not help (Fig.~\ref{fig:specdec}, Table~\ref{tab:spec_accept}).
+Acceptance was not the problem: the model accepts 90--93\% of MTP-1's predicted tokens, versus 69--76\% for MTP-2 and only 12--16\% for N-gram.
+On the 2B model, the best option (MTP-1) is only 8\% faster than plain decoding despite that high acceptance, likely because the GPU is already saturated.
+N-gram lookup is 38\% slower likely due to a significantly lower acceptance rate.
+On the 9B model, every method is slower than plain decoding (by $2.6\times$ to $5.1\times$) despite 93\% acceptance.
+KV-cache memory is likley the root cause: the 9B model leaves little room on a 24\,GB card, and speculation takes some of it from the KV cache, so fewer requests fit at once.
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+  \begin{axis}[
+    xbar, width=5.6cm, height=2.9cm, bar width=6.5pt,
+    title={\footnotesize\textbf{2B, high batch (256 in-flight)}},
+    xlabel={\scriptsize Output throughput (tok/s)},
+    xmin=0, xmax=3200,
+    ytick={1,2,3,4},
+    yticklabels={N-gram, MTP-2, MTP-1, No spec.},
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=west},
+    enlarge y limits=0.18,
+    axis x line*=bottom, axis y line*=left,
+    xmajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barPrimary!85, draw=none] coordinates {(1408,1) (2220,2) (2452,3) (2275,4)};
+  \end{axis}
+\end{tikzpicture}
+
+\vspace{4pt}
+\begin{tikzpicture}
+  \begin{axis}[
+    xbar, width=5.6cm, height=2.9cm, bar width=6.5pt,
+    title={\footnotesize\textbf{9B, high batch (32 in-flight)}},
+    xlabel={\scriptsize Output throughput (tok/s)},
+    xmin=0, xmax=380,
+    ytick={1,2,3,4},
+    yticklabels={MTP-2, N-gram, MTP-1, No spec.},
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=west},
+    enlarge y limits=0.18,
+    axis x line*=bottom, axis y line*=left,
+    xmajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barSecondary!85, draw=none] coordinates {(54,1) (83,2) (104,3) (275,4)};
+  \end{axis}
+\end{tikzpicture}
+\caption{Speculative decoding in vLLM BF16 at production batch sizes. High token acceptance does not translate to high-batch throughput gains.}
+\label{fig:specdec}
+\end{figure}
+
+This is likely downstream of our large batches to maximize throughput for data generation.
+In a separate sweep, Fig.~\ref{fig:mtp_crossover} shows that on the 9B model MTP-1 is $60\%$ faster at 4 requests in flight (58 to 93 tok/s) but $38$--$42\%$ slower at 16 and 32.
+The 2B model shows the same trend more gently, with the gain shrinking from $+31\%$ at 16 in flight to $+19\%$ at 256.
+This matches the batch-size crossover reported in \textit{Speculative Decoding: Fact or Myth}~\cite{lin2026speculative}.
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+  \begin{axis}[
+    ybar, width=6.6cm, height=3.3cm, bar width=13pt,
+    title={\footnotesize\textbf{9B BF16: MTP-1 Batch-Size Crossover}},
+    title style={yshift=11pt},
+    xlabel={\scriptsize Requests in flight},
+    ylabel={\scriptsize Output tok/s},
+    ymin=0, ymax=215,
+    symbolic x coords={4, 16, 32},
+    xtick=data,
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=south, yshift=1pt},
+    enlarge x limits=0.28,
+    legend columns=2,
+    legend style={at={(0.5,1.02)}, anchor=south, font=\scriptsize, draw=none, fill=none, /tikz/every even column/.append style={column sep=8pt}},
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barMuted!85, draw=none] coordinates {(4,58) (16,172) (32,172)};
+    \addplot[fill=barSecondary!85, draw=none] coordinates {(4,93) (16,107) (32,100)};
+    \legend{No spec., MTP-1}
+  \end{axis}
+\end{tikzpicture}
+\caption{MTP-1 speculative decoding on 9B BF16 helps at low batch ($+60\%$ at 4 in-flight) but hurts at higher batch ($-38\%$ to $-42\%$), matching~\cite{lin2026speculative}.}
+\label{fig:mtp_crossover}
+\end{figure}
+
+In the case of maximizing throughput / data generation, we should elect to keep speculative decoding off in favor of large batches.
+
+\subsection{Quantization and Number Formats}
+On our L4 GPU, the 9B Generators weights in BF16 take 16.7\,GB and leave only \tilde{} 1.4\,GB for KV cache, capping effective concurrency we can leverage.
+We therefore evaluated four practical formats in vLLM---BF16, FP16, online FP8, and calibrated GPTQ INT4 (W4A16)~\cite{frantar2023gptq}---sweeping concurrency to each format's best operating point (Fig.~\ref{fig:quant_peak} and Fig.~\ref{fig:quant_9b_sweep}).
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+  \begin{axis}[
+    ybar, width=6.6cm, height=3.1cm, bar width=15pt,
+    title={\footnotesize\textbf{2B (WC): Compute-Bound Across Formats}},
+    ylabel={\scriptsize Peak tok/s},
+    ymin=0, ymax=3300,
+    symbolic x coords={BF16, FP16, FP8, INT4},
+    xtick=data,
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=south, yshift=1pt},
+    enlarge x limits=0.2,
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barPrimary!85, draw=none] coordinates {(BF16,2671) (FP16,2659) (FP8,2744) (INT4,2762)};
+  \end{axis}
+\end{tikzpicture}
+
+\vspace{4pt}
+\begin{tikzpicture}
+  \begin{axis}[
+    ybar, width=6.6cm, height=3.1cm, bar width=15pt,
+    title={\footnotesize\textbf{9B (SE): Memory-Bound, Unlocked by FP8 / INT4}},
+    ylabel={\scriptsize Peak tok/s},
+    ymin=0, ymax=1050,
+    symbolic x coords={BF16, FP16, FP8, INT4},
+    xtick=data,
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=south, yshift=1pt},
+    enlarge x limits=0.2,
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barSecondary!85, draw=none] coordinates {(BF16,204) (FP16,203) (FP8,769) (INT4,849)};
+  \end{axis}
+\end{tikzpicture}
+\caption{Peak vLLM throughput by number format on one L4. Quantization barely moves the compute-bound 2B model ($+3\%$) but accelerates the memory-bound 9B model by $3.8\times$--$4.2\times$.}
+\label{fig:quant_peak}
+\end{figure}
+
+The two generators behave oppositely.
+On 2B, weights occupy only 3.6\,GB in BF16, so all formats are compute-bound within 3\% of each other (2,659--2,762 tok/s), while 4-bit quantization degrades sampled accuracy (GPTQ INT4 drops $-3.8$ points; uncalibrated FP4 drops $-10.1$ points).
+On 9B, shrinking weights from 16.7\,GB (BF16) to 10.3\,GB (FP8) or 7.2\,GB (INT4) frees KV-cache VRAM and unlocks 128 requests in flight (Fig.~\ref{fig:quant_9b_sweep}), boosting throughput by $+277\%$ (FP8) and $+316\%$ (INT4) with no measurable drop in sampled accuracy (Table~\ref{tab:quant_summary}).
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+  \begin{axis}[
+    width=6.6cm, height=3.4cm,
+    title={\footnotesize\textbf{9B Scaling: Quantization Unlocks High Concurrency}},
+    title style={yshift=11pt},
+    xlabel={\scriptsize Requests in flight},
+    ylabel={\scriptsize Output tok/s},
+    symbolic x coords={16,32,64,128,256},
+    xtick={16,32,64,128,256},
+    ymin=0, ymax=950,
+    tick label style={font=\scriptsize},
+    legend columns=3,
+    legend style={at={(0.5,1.02)}, anchor=south, font=\scriptsize, draw=none, fill=none, /tikz/every even column/.append style={column sep=6pt}},
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[color=barNeutral, line width=1.3pt, mark=*, mark size=1.8pt] coordinates {
+      (16,197) (32,195) (64,181)
+    };
+    \addplot[color=barPrimary, line width=1.4pt, mark=square*, mark size=1.8pt] coordinates {
+      (16,300) (32,449) (64,598) (128,727) (256,734)
+    };
+    \addplot[color=barSecondary, line width=1.4pt, mark=triangle*, mark size=2.1pt] coordinates {
+      (16,427) (32,600) (64,701) (128,826) (256,765)
+    };
+    \legend{BF16, FP8, INT4 (GPTQ)}
+  \end{axis}
+\end{tikzpicture}
+\caption{vLLM 9B steady-state throughput vs.\ requests in flight. BF16 stalls at 16 in-flight due to VRAM exhaustion, whereas FP8 and INT4 scale cleanly to 128 in-flight.}
+\label{fig:quant_9b_sweep}
+\end{figure}
+
+\begin{table}[!htbp]
+\caption{Quantization Cost and Accuracy Summary in vLLM on One L4 (\$0.854/GPU-hr).}
+\label{tab:quant_summary}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Model / Format} & \textbf{Weights} & \textbf{Peak tok/s} & \textbf{\$/1k Correct} & \textbf{Acc.\ $\Delta$} \\
+\midrule
+2B BF16 & 3.6\,GB & 2,671 & \$0.10 & ref. \\
+2B FP8 & 2.4\,GB & 2,744 & \$0.09 & $+0.1$ pts \\
+2B INT4 (GPTQ) & 1.6\,GB & 2,762 & \$0.11 & $-3.8$ pts \\
+\midrule
+9B BF16 & 16.7\,GB & 204 & \$0.69 & ref. \\
+9B FP8 & 10.3\,GB & 769 & \$0.19 & $-0.7$ pts \\
+9B INT4 (GPTQ) & 7.2\,GB & 849 & \$0.17 & $+1.5$ pts \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two practical notes follow.
+First, even when aggregate accuracy holds, quantized outputs are not identical: exact greedy string match against BF16 drops to 14--22\% for FP8 and 8--13\% for INT4, and downstream SFT on quantized traces remains untested.
+Second, unlocking FP8/INT4 on 9B reshapes the real hardware budget: at BF16 defaults, one L4 GPU-hour buys 7.4 WC samples per SE sample, whereas under tuned FP8/INT4 settings, total 1,000-problem pool generation drops from 2.82 to 1.62 GPU-hours (\$2.40 to \$1.38) and the equal-GPU-hour ratio converges to $\sim 3.2:1$---closely matching Bansal et al.'s $3:1$ ratio.
+
+% =======================================================
+%  VI. DISCUSSION
+% =======================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Agreement with Bansal et al.}
+Overall, our Qwen 3.5 reproduction agrees strongly with Bansal et al.~\cite{bansal2024smaller} on synthetic data properties and directionally on student accuracy.
+Solution diversity ($+151\%$ vs.\ $+125\%$) and training-pool FPR ($+54\%$ vs.\ $+41\%$ relative) reproduce cleanly, likely amplified slightly by our wider $4.1:1$ compute ratio compared to the paper's $3:1$.
+Two notable deviations remain: our coverage advantage is much tighter ($+1.4\%$ vs.\ $+6.0\%$ relative), and our $+1.7$-point MATH-500 student gap ($+6.3\%$ relative) is not statistically conclusive at $n=500$.
+Several factors explain these differences: our models are much smaller (0.8B/2B/9B vs.\ 7B/9B/27B), our training pool uses 1,000 rather than 7,500 problems, the original paper's training codebase was never released (forcing different step counts and learning rates), and our FPR audit relies on a local 20B judge rather than Gemini 1.5 Pro plus human ratings.
+
+\subsection{Systems Trade-Offs}
+Two practical lessons emerged from running both the distillation and systems tracks on a single 24\,GB GPU.
+First, \textit{teacher--student hierarchy is essential}: when the student (Qwen3-1.7B) already outperformed the weak teacher, SFT hurt performance, and meaningful distillation required stepping down to Qwen3.5-0.8B.
+Second, \textit{inference optimizations are not universally beneficial}: serving-engine choice creates order-of-magnitude throughput differences, and speculative decoding---which targets low-batch, memory-bandwidth-bound latency---either saturates on small models (2B) or actively degrades high-batch throughput when draft state competes with the KV cache (9B).
+
+\subsection{Limitations and Future Work}
+Our study has three primary limitations that motivate immediate follow-up work:
+(1)~our FPR audit lacks blind human calibration labels to measure agreement with the local 20B judge;
+(2)~our filtering pipeline relies on verifiable final answers in mathematics and does not yet extend to non-verifiable, open-ended tasks where verifier or reward models are required; and
+(3)~future work can extend compute-optimal synthetic data pipelines beyond text to multimodal generation using modular serving architectures (e.g., M*).
+
+% [EXPANSION HOOK: Add Experiment 13 error/repetition-loop analysis, difficulty-level breakdown, 2048-token cap check, lr=1e-6 check, and deeper systems trade-offs around quantization accuracy vs throughput.]
+
+% =======================================================
+%  VII. CONTRIBUTION STATEMENT
+% =======================================================
+\section{Contribution Statement}
+
+\textbf{Arnav Mahajan (Team T12, Solo Member):} Solo project.
+
+% =======================================================
+%  VIII. STATEMENT OF AI TOOL USE
+% =======================================================
+\section{Statement of AI Tool Use}
+
+As discussed in the Project README, AI tools such as Claude Sonnet / Opus, Grok, Gemini Neon, were used for this project to:
+
+1. Generate code.
+
+2. Debug experiment bugs.
+
+3. Draft deliverables such as my slide show and this paper.
+
+All AI-written text was reviewed and edited by me. 
+Deliverables and text were drafted at high granularity (i.e. section by section prompts, iterated upon) 
+and output was frequently rewritten or reorganized.
+Code was also reviewed and verified.
+Generally a paradigm of drafting experiments by hand and using Sonnet to run them.
+
+% =======================================================
+%  APPENDIX
+% =======================================================
+\appendices
+
+\section{Prompts}
+\label{app:prompts}
+
+Sampling and MATH-500 evaluation use the Minerva four-shot prompt~\cite{lewkowycz2022minerva}.
+The same four exemplars are prepended to every problem.
+The one- and two-shot variants keep the first one or two exemplars and the same closing line.
+The zero-shot prompt is only \texttt{Problem:} / \texttt{Solution:}.
+Generation stops at ``I hope it is correct.'' or at a new \texttt{Problem:} line.
+
+\subsection{Four-Shot Exemplars}
+
+\promptbox{%
+\textbf{Problem.}
+Find the domain of the expression $\frac{\sqrt{x-2}}{\sqrt{5-x}}$.
+
+\textbf{Solution.}
+The expressions inside each square root must be non-negative.
+Therefore, $x-2 \ge 0$, so $x\ge 2$, and $5-x \ge 0$, so $x \le 5$.
+Also, the denominator cannot be equal to zero, so $5-x>0$, which gives $x<5$.
+Therefore, the domain of the expression is $[2,5)$.
+
+Final Answer: The final answer is $[2,5)$. I hope it is correct.}
+
+\promptbox{%
+\textbf{Problem.}
+If $\det \mathbf{A} = 2$ and $\det \mathbf{B} = 12$, then find $\det(\mathbf{A}\mathbf{B})$.
+
+\textbf{Solution.}
+We have that $\det(\mathbf{A}\mathbf{B}) = (\det \mathbf{A})(\det \mathbf{B}) = (2)(12) = 24$.
+
+Final Answer: The final answer is $24$. I hope it is correct.}
+
+\promptbox{%
+\textbf{Problem.}
+Terrell usually lifts two 20-pound weights 12 times.
+If he uses two 15-pound weights instead, how many times must Terrell lift them in order to lift the same total weight?
+
+\textbf{Solution.}
+If Terrell lifts two 20-pound weights 12 times, he lifts a total of $2\cdot 12\cdot 20=480$ pounds of weight.
+If he lifts two 15-pound weights instead for $n$ times, he will lift a total of $2\cdot 15\cdot n=30n$ pounds of weight.
+Equating this to 480 pounds, we can solve for $n$: $30n=480$, so $n=16$.
+
+Final Answer: The final answer is $16$. I hope it is correct.}
+
+\promptbox{%
+\textbf{Problem.}
+If the system of equations $6x-4y=a$ and $6y-9x=b$ has a solution $(x, y)$ where $x$ and $y$ are both nonzero, find $a/b$, assuming $b$ is nonzero.
+
+\textbf{Solution.}
+If we multiply the first equation by $-\frac{3}{2}$, we obtain $6y-9x=-\frac{3}{2}a$.
+Since we also know that $6y-9x=b$, we have $-\frac{3}{2}a=b$, so $\frac{a}{b}=-\frac{2}{3}$.
+
+Final Answer: The final answer is $-\frac{2}{3}$. I hope it is correct.}
+
+\promptbox{%
+\textbf{Target, appended after the exemplars.}
+
+\texttt{Problem:}
+
+\{problem\}
+
+\texttt{Solution:}}
+
+\section{Judge Prompt}
+\label{app:judge}
+
+The false-positive audit sends the following prompt to \texttt{gpt-oss-20b} (three blind passes, temperature 1.0).
+The model must return one JSON object and no other text.
+
+\promptbox{%
+You are checking the reasoning in a solution to a math problem.
+Decide whether the reasoning is correct.
+Judge the steps, not only the final answer: a solution can reach a right answer by wrong reasoning.
+
+Mark the reasoning INCORRECT if any of these is true:
+a step contains a mathematical or logical error, even if later steps cancel it;
+the final answer does not follow from the steps;
+a key step is guessed or asserted without support;
+or the problem is misread.
+
+Do not mark it incorrect for being brief, skipping routine algebra, awkward wording, formatting, or using an unusual but valid method.
+
+Problem: \{problem\}
+
+Solution: \{solution\}
+
+Reply with one JSON object and nothing else:
+\{\texttt{"first\_error"}: \texttt{"<the first wrong step, or null>"}, \texttt{"verdict"}: \texttt{"CORRECT"} or \texttt{"INCORRECT"}\}.}
+
+% =======================================================
+%  REFERENCES
+% =======================================================
+\begin{thebibliography}{00}
+
+\bibitem{hinton2015distilling}
+G.~Hinton, O.~Vinyals, and J.~Dean,
+``Distilling the knowledge in a neural network,''
+arXiv:1503.02531, 2015.
+
+\bibitem{bansal2024smaller}
+H.~Bansal, A.~Hosseini, R.~Agarwal, V.~Q. Tran, and M.~Kazemi,
+``Smaller, weaker, yet better: Training LLM reasoners via compute-optimal sampling,''
+\textit{arXiv preprint arXiv:2408.16737}, 2024.
+
+\bibitem{snell2024testtime}
+C.~Snell, J.~Lee, K.~Xu, and A.~Kumar,
+``Scaling LLM test-time compute optimally can be more effective than scaling model parameters,''
+\textit{arXiv preprint arXiv:2408.03314}, 2024.
+
+\bibitem{zelikman2022star}
+E.~Zelikman, Y.~Wu, J.~Mu, and N.~D. Goodman,
+``STaR: Bootstrapping reasoning with reasoning,''
+in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, 2022.
+
+\bibitem{yuan2023scaling}
+Z.~Yuan, H.~Yuan, C.~Li, G.~Dong, K.~Lu, C.~Tan, C.~Zhou, and J.~Zhou,
+``Scaling relationship on learning mathematical reasoning with large language models,''
+\textit{arXiv preprint arXiv:2308.01825}, 2023.
+
+\bibitem{zheng2023judge}
+L.~Zheng, W.-L. Chiang, Y.~Sheng, \textit{et al.},
+``Judging LLM-as-a-judge with MT-Bench and Chatbot Arena,''
+in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, 2023.
+
+\bibitem{yuan2024selfreward}
+W.~Yuan, R.~Y. Pang, K.~Cho, S.~Sukhbaatar, J.~Xu, and J.~Weston,
+``Self-rewarding language models,''
+\textit{arXiv preprint arXiv:2401.10020}, 2024.
+
+\bibitem{zhang2024generative}
+L.~Zhang, A.~Hosseini, H.~Bansal, M.~Kazemi, A.~Kumar, and R.~Agarwal,
+``Generative verifiers: Reward modeling as next-token prediction,''
+\textit{arXiv preprint arXiv:2408.15240}, 2024.
+
+\bibitem{kwon2023vllm}
+W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H. Yu, J.~E. Gonzalez, H.~Zhang, and I.~Stoica,
+``Efficient memory management for large language model serving with PagedAttention,''
+in \textit{Proc.\ ACM SIGOPS Symposium on Operating Systems Principles (SOSP)}, 2023.
+
+\bibitem{zheng2024sglang}
+L.~Zheng, L.~Yin, Z.~Xie, \textit{et al.},
+``SGLang: Efficient execution of structured language model programs,''
+\textit{arXiv preprint arXiv:2312.07104}, 2024.
+
+\bibitem{leviathan2023speculative}
+Y.~Leviathan, M.~Kalman, and Y.~Matias,
+``Fast inference from transformers via speculative decoding,''
+in \textit{Proc.\ International Conference on Machine Learning (ICML)}, 2023.
+
+% TODO: Verify exact author/venue for Week 8 course reading "Speculative Decoding: Fact or Myth" (Lin, 2026) from syllabus.
+\bibitem{lin2026speculative}
+Lin,
+``Speculative decoding: Fact or myth,''
+2026.
+
+\bibitem{frantar2023gptq}
+E.~Frantar, S.~Ashkboos, T.~Hoefler, and D.~Alistarh,
+``GPTQ: Accurate post-training quantization for generative pre-trained transformers,''
+in \textit{Proc.\ International Conference on Learning Representations (ICLR)}, 2023.
+
+\bibitem{hendrycks2021math}
+D.~Hendrycks, C.~Burns, S.~Kadavath, A.~Arora, S.~Basart, E.~Tang, D.~Song, and J.~Steinhardt,
+``Measuring mathematical problem solving with the MATH dataset,''
+in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, 2021.
+
+\bibitem{lightman2023verify}
+H.~Lightman, V.~Kosaraju, Y.~Burda, H.~Edwards, B.~Baker, T.~Lee, J.~Leike, J.~Schulman, I.~Sutskever, and K.~Cobbe,
+``Let's verify step by step,''
+\textit{arXiv preprint arXiv:2305.20050}, 2023.
+
+\bibitem{lewkowycz2022minerva}
+A.~Lewkowycz, A.~Andreassen, D.~Dohan, \textit{et al.},
+``Solving quantitative reasoning problems with language models,''
+in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, 2022.
+
+\bibitem{gemma2024}
+Gemma Team, T.~Mesnard, C.~Hardin, R.~Dadashi, \textit{et al.},
+``Gemma: Open models based on Gemini research and technology,''
+\textit{arXiv preprint arXiv:2403.08295}, 2024.
+
+\bibitem{gemma2_2024}
+Gemma Team, M.~Riviere, S.~Pathak, P.~G. Sessa, \textit{et al.},
+``Gemma 2: Improving open language models at a practical size,''
+\textit{arXiv preprint arXiv:2408.00118}, 2024.
+
+\bibitem{qwen35}
+Qwen Team, ``Qwen 3.5 base model cards,'' Hugging Face, 2026.
+[Online]. Available: \url{https://huggingface.co/Qwen}
+
+\end{thebibliography}
+
+\end{document}
