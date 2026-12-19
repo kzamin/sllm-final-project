@@ -79,7 +79,7 @@ In this project, we reproduce \textit{Smaller, Weaker, Yet Better}~\cite{bansal2
 We repeat that comparison with Qwen 3.5 on one 24\,GB NVIDIA L4, fine-tuning a 0.8B student on MATH~\cite{hendrycks2021math} using data from a 2B generator and a 9B generator.
 On MATH-500~\cite{lightman2023verify}, the WC student reaches 28.6\% Pass@1, compared with 26.8\% for the SE student and 23.8\% with no fine-tuning.
 The training data follows the same pattern: WC solutions are $2.5\times$ more diverse, coverage is slightly higher, and the false-positive rate is higher.
-Of four serving engines on the same GPU, vLLM~\cite{kwon2023vllm} is the fastest, at 2{,}275 tokens/s on the 2B model, about $2\times$ SGLang.
+Of four serving engines on the same GPU, vLLM~\cite{kwon2023vllm} is the fastest at 2{,}275 tokens/s on the 2B model, with SGLang at 80--90\% of vLLM's throughput.
 High-batch speculative decoding adds only 8\% on the 2B model and slows the 9B model by $3\times$--$5\times$.
 \end{abstract}
 
@@ -508,7 +508,10 @@ We first benchmarked four serving engines in BF16 on our 4-shot MATH sampling wo
 vLLM leads cleanly on both models, reaching 2,275 tok/s on 2B and 275 tok/s on 9B.
 HuggingFace Transformers (our control) with static batching is $8\times$--$19\times$ slower (117 and 36 tok/s) because each batch waits for its longest sequence to finish.
 TensorRT-LLM becomes close to vLLM, reaching 1,720 tok/s on 2B (at 128 in-flight), but runs out of memory (OOM) loading the 9B model on a 24\,GB card.
-SGLang trails vLLM at 1,060 tok/s on 2B and 88 tok/s on 9B. The gap between SGLang and vLLM is likely due to Qwen's Gated-DeltaNet state cache capping concurrency. Even after tuning recurrent state to BF16 and disabling the radix cache, a $\sim 2\times$ gap remains.
+
+In our course presentation we reported that SGLang trailed vLLM at 1,060 tok/s on 2B and 88 tok/s on 9B (Fig.~\ref{fig:engines}).
+We hypothesized an architectural mismatch: Qwen's Gated-DeltaNet state cache caps SGLang's concurrency, and a $\sim 2\times$ gap remained after tuning the recurrent state to BF16 and disabling the radix cache.
+This explanation turned out to be wrong after re-profiling. Below, we discuss the changes.
 
 \begin{figure}[!htbp]
 \centering
@@ -555,8 +558,94 @@ SGLang trails vLLM at 1,060 tok/s on 2B and 88 tok/s on 9B. The gap between SGLa
 \label{fig:engines}
 \end{figure}
 
-Overall, it seems like vLLM is the best serving engine for this particular usecase. Given the gap between these results, this motivates the need to do usecase
-specific benchmarking on serving engines to ensure GPU-hour usage is minimized (Table~\ref{tab:engine_hours}). 
+\textbf{Re-profiling the SGLang gap.}
+After presenting these results, based on the feedback we recieved, we profiled both engines during steady decoding at 16, 64, and 256 requests in flight.
+Sampling took 27--48\% of SGLang's GPU time, against 2--5\% in vLLM (Fig.~\ref{fig:gpu_time}).
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+  \begin{axis}[
+    ybar=2pt, width=7.4cm, height=4.0cm, bar width=14pt,
+    title={\footnotesize\textbf{Sampling Share of GPU Time in Steady Decode (2B)}},
+    title style={yshift=11pt},
+    ylabel={\scriptsize Share of GPU kernel time (\%)},
+    xlabel={\scriptsize Requests in flight},
+    ymin=0, ymax=58,
+    symbolic x coords={16, 64, 256},
+    xtick=data,
+    tick label style={font=\scriptsize},
+    nodes near coords={\pgfmathprintnumber[fixed,fixed zerofill,precision=1]{\pgfplotspointmeta}},
+    nodes near coords style={font=\scriptsize, anchor=south, yshift=1pt},
+    enlarge x limits=0.25,
+    legend columns=2,
+    legend style={at={(0.5,1.02)}, anchor=south, font=\scriptsize, draw=none, fill=none, /tikz/every even column/.append style={column sep=8pt}},
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barPrimary!85, draw=none] coordinates {(16,1.8) (64,3.6) (256,5.0)};
+    \addplot[fill=barSecondary!85, draw=none] coordinates {(16,26.6) (64,39.3) (256,48.1)};
+    \legend{vLLM, SGLang}
+  \end{axis}
+\end{tikzpicture}
+\caption{Share of GPU kernel time spent in sampling during steady decode (temperature 0.7, top-$k$ 3), by engine and requests in flight.}
+\label{fig:gpu_time}
+\end{figure}
+
+We traced this to our benchmark client, which sent a per-request sampling seed with every request.
+SGLang 1.0 handles any seeded request on a slow path that sorts the whole vocabulary at every step, while vLLM is unaffected.
+Rerunning without seeds, SGLang rises from 642 to 939 tok/s at 32 in flight and from 931 to 1,479 tok/s at 256, which is $0.90\times$ and $0.80\times$ of 
+vLLM (1,039 and 1,856 tok/s; Fig.~\ref{fig:engine_seed}).
+On the 9B, SGLang rises about 20\% (82 to 100 tok/s at 8 in flight) but remains capped at 10 running requests by KV memory.
+Applying these rates to our GPU estimates lowers SGLang's estimated generation time from 2.2 to 1.3 GPU-hours on the 2B pool and from 5.7 to 4.7 on the 9B pool (Table~\ref{tab:engine_hours}).
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+  \begin{axis}[
+    xbar, bar shift=0pt, width=5.8cm, height=2.5cm, bar width=6.5pt,
+    title={\footnotesize\textbf{2B generator, 32 in flight}},
+    xlabel={\scriptsize Output throughput (tok/s)},
+    xmin=0, xmax=1400,
+    ytick={1,2,3},
+    yticklabels={SGLang (seeded), SGLang (no seed), vLLM},
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=west},
+    enlarge y limits=0.22,
+    axis x line*=bottom, axis y line*=left,
+    xmajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barMuted!90, draw=none] coordinates {(642,1)};
+    \addplot[fill=barSecondary!85, draw=none] coordinates {(939,2)};
+    \addplot[fill=barPrimary!85, draw=none] coordinates {(1039,3)};
+  \end{axis}
+\end{tikzpicture}
+
+\vspace{4pt}
+\begin{tikzpicture}
+  \begin{axis}[
+    xbar, bar shift=0pt, width=5.8cm, height=2.5cm, bar width=6.5pt,
+    title={\footnotesize\textbf{2B generator, 256 in flight}},
+    xlabel={\scriptsize Output throughput (tok/s)},
+    xmin=0, xmax=2400,
+    ytick={1,2,3},
+    yticklabels={SGLang (seeded), SGLang (no seed), vLLM},
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=west},
+    enlarge y limits=0.22,
+    axis x line*=bottom, axis y line*=left,
+    xmajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barMuted!90, draw=none] coordinates {(931,1)};
+    \addplot[fill=barSecondary!85, draw=none] coordinates {(1479,2)};
+    \addplot[fill=barPrimary!85, draw=none] coordinates {(1856,3)};
+  \end{axis}
+\end{tikzpicture}
+\caption{2B throughput with and without per-request seeds. vLLM runs with prefix caching and SGLang with the radix cache off, as in the original measurements.}
+\label{fig:engine_seed}
+\end{figure}
 
 \begin{table}[!htbp]
 \centering
@@ -571,7 +660,8 @@ specific benchmarking on serving engines to ensure GPU-hour usage is minimized (
 \midrule
 vLLM & \textbf{1.0 h} & \textbf{1.8 h} \\
 TensorRT-LLM & 1.3 h & OOM \\
-SGLang & 2.2 h & 5.7 h \\
+SGLang (seeded) & 2.2 h & 5.7 h \\
+SGLang (no seed) & 1.3 h & 4.7 h \\
 HF Transformers & 19.6 h & 13.8 h \\
 \bottomrule
 \end{tabular}
@@ -579,12 +669,20 @@ HF Transformers & 19.6 h & 13.8 h \\
 {\normalfont\footnotesize Estimated GPU-hours on one L4 to generate the student training pools, from the best measured BF16 rates above.\par}
 \end{table}
 
+Overall, vLLM is the fastest engine for this use case and the only one that ran every cell.
+However, SGLang's gap is much smaller than we first reported (0.8--0.9$\times$ instead of about 0.5$\times$), 
+and the process of finding this root cause highlighted the importance of profiling alongside benchmarking for usecases.
+With extensive profiling and benchmarking like we did above, practioners can find a serving solution that allows them to minimize physical GPU-hours 
+for their usecases
+(Table~\ref{tab:engine_hours}).
+
 \textbf{Concurrency.}
 We also swept the number of requests in flight in vLLM from 16 to 512 (Fig.~\ref{fig:inflight_tradeoff}).
 Decoding is memory-bandwidth-bound at small batches, so more concurrent requests raise utilization at the cost of per-request latency: throughput rises $3.6\times$ (758 to 2,717 tok/s) while median end-to-end request latency climbs $9.3\times$ (4.0 to 37.2\,s; median time-per-output-token rises from 21 to 199\,ms) and p95 time-to-first-token (TTFT) grows from 0.2\,s to 9.4\,s.
 Returns diminish past 256 in flight: going to 512 adds only 7\% throughput but nearly doubles median latency (19.1 to 37.2\,s).
 Given that synthetic / offline data generation is latency-insensitive, we aim to maximize throughput over latency.
-Across engines, vLLM and TensorRT-LLM are tied at 1 request in flight (62 vs.\ 63 tok/s) and SGLang is close behind (47 tok/s), but vLLM keeps scaling to 256 in flight while SGLang flattens early.
+Across engines, vLLM and TensorRT-LLM are tied at 1 request in flight (62 vs.\ 63 tok/s) and SGLang is close behind (47 tok/s), 
+but with seeded requests SGLang flattens early (642 tok/s at 32 in flight, 931 at 256), which the re-profiling above explains.
 
 \begin{figure}[!htbp]
 \centering
@@ -921,7 +1019,8 @@ Several factors explain these differences: our models are much smaller (0.8B/2B/
 \subsection{Systems Trade-Offs}
 Two practical lessons emerged from running both the distillation and systems tracks on a single 24\,GB GPU.
 First, \textit{teacher--student hierarchy is essential}: when the student (Qwen3-1.7B) already outperformed the weak teacher, SFT hurt performance, and meaningful distillation required stepping down to Qwen3.5-0.8B.
-Second, \textit{inference optimizations are not universally beneficial}: serving-engine choice creates order-of-magnitude throughput differences, and speculative decoding---which targets low-batch, memory-bandwidth-bound latency---either saturates on small models (2B) or actively degrades high-batch throughput when draft state competes with the KV cache (9B).
+Second, \textit{inference optimizations are not universally beneficial}: 
+static batching is $8\times$--$19\times$ slower than a continuous-batching engine, while SGLang reaches 80--90\% of vLLM once the per-request seed is removed, and speculative decoding---which targets low-batch, memory-bandwidth-bound latency---either saturates on small models (2B) or actively degrades high-batch throughput when draft state competes with the KV cache (9B).
 
 \subsection{Limitations and Future Work}
 Our study has three primary limitations that motivate immediate follow-up work:
