@@ -64,11 +64,11 @@ Every accuracy number uses the same setup:
 - **Model:** Student Qwen3.5-0.8B-Base (0.75B), full BF16 fine-tune. Generators Qwen3.5-2B-Base (1.88B) and Qwen3.5-9B-Base (7.94B), weights frozen.
 - **Data or benchmark:** 1,000 problems from the MATH training split. Test set is MATH-500 (Lightman et al.), greedy, one sample. Headline prompt is the Minerva 4-shot prompt; 0-shot, 1-shot, and 2-shot are reported too.
 - **Software:** Python 3.12, vLLM 0.33.0, TRL 1.18.0, Transformers from that vLLM install. Grading uses `math-verify` (symbolic equality, then a normalized string match).
-- **Hardware:** One NVIDIA L4 (24 GB) on a `g2-standard-8` VM in `us-central1`. On-demand price used for dollar figures: $0.854 per GPU-hour. Some jobs ran on Spot after on-demand capacity ran out.
+- **Hardware:** One NVIDIA L4 (24 GB) on a `g2-standard-8` VM in `us-central1` (experiments 16–18 ran on the same machine type in `europe-west3`). On-demand price used for dollar figures: $0.854 per GPU-hour. Some jobs ran on Spot after on-demand capacity ran out.
 - **Fixed settings:** Sampling at temperature 0.7, top-k 3, 1,024-token cap, duplicates kept. Training is 1,000 steps, per-device batch 4, gradient accumulation 4 (effective batch 16), cosine schedule, warmup 0.03, learning rate 1e-5, sequence length 1,024, gradient checkpointing. The reported checkpoint is the final one.
 - **Samples and seeds:** Seeds 0–3 reshuffle one sampling draw. They do not draw new solutions, so the intervals leave out sampling variance. Accuracy intervals are a two-level bootstrap, 10,000 resamples, over the 500 test problems and then over runs. A difference counts only when the 95% interval excludes zero and every run of one arm beats every run of the other.
 - **Metrics:** MATH-500 greedy accuracy; coverage (problems with at least one correct solution); diversity (distinct correct solutions per problem); false-positive rate on answer-correct traces; output tokens/s, time to first token, peak GPU memory, and dollars per correct answer for the serving runs.
-- **Compute used:** Generating the 1,000-problem pools at BF16 defaults took 1.01 GPU-hours (WC) and 1.81 GPU-hours (SE). Experiments 8, 9, and 10 took about 9, 7.8, and 8 GPU-hours. Earlier sampling and training jobs are logged per job under `runs/e6_*` through `runs/e10_*` and are not folded into those three totals.
+- **Compute used:** Generating the 1,000-problem pools at BF16 defaults took 1.01 GPU-hours (WC) and 1.81 GPU-hours (SE). Experiments 8, 9, and 10 took about 9, 7.8, and 8 GPU-hours. Earlier sampling and training jobs are logged per job under `runs/e6_*` through `runs/e10_*` and are not folded into those three totals. Across all 18 experiments the total is about 85 GPU-hours.
 
 ## 4. Results
 
@@ -76,7 +76,7 @@ MATH-500 greedy accuracy, percent. Four-shot means use four seeds. The untuned r
 
 | Method | 4-shot accuracy (%) | vs. the other trained student | Source |
 | --- | --- | --- | --- |
-| Untuned 0.8B | 23.8 | WC is +5.0 points over untuned, 95% interval [+1.4, +8.5] | `runs/e6_*`, VM re-eval |
+| Untuned 0.8B | 23.8 | WC is +4.8 points over untuned, 95% interval [+1.4, +8.5] | `runs/e6_*`, VM re-eval |
 | WC (2B data, 29 samples) | 28.6 | +1.7 vs. SE, [−1.6, +5.0] | `runs/e6_*`–`runs/e9_*`, seeds 0–3 |
 | SE (9B data, 7 samples) | 26.8 | every WC seed is above every SE seed; closest pair differs by 0.2 | same runs |
 
@@ -107,7 +107,7 @@ Generator throughput on the same L4, at each format’s best in-flight level. Ac
 | Diversity | About +125% relative (~2.25×) at the high budget | 2.5× (8.20 vs. 3.27) | Agrees. The curves do not cross once WC is allowed more samples. |
 | Coverage | About +6% relative | +1.4% relative (72.8 vs. 71.8) | Same sign, much smaller, and this is one draw with no interval. |
 | False-positive rate | About +7 points, Gemini 1.5 Pro plus a human check | +6.1 points, local 20B judge, no human labels | Size matches. The judge is unvalidated. |
-| Serving | Not in Bansal et al. The match is FLOPs, about 3 WC samples per SE sample. | At BF16 defaults one GPU-hour buys 7.4 WC samples per SE sample. Fastest FP8 settings move that to about 3.2. INT4 speeds the 9B about 4× (849 vs. 204 tok/s). | The 9B is memory-bound on this card until the weights shrink. vLLM was the fastest engine we ran. Speculative decoding did not raise throughput. |
+| Serving | Not in Bansal et al. The match is FLOPs, about 3 WC samples per SE sample. | At BF16 defaults one GPU-hour buys 7.4 WC samples per SE sample. Fastest FP8 settings move that to about 3.2. INT4 speeds the 9B about 4× (849 vs. 204 tok/s). | The 9B is memory-bound on this card until the weights shrink. vLLM was the fastest engine we ran; SGLang reached 0.80–0.90× of vLLM on the 2B once per-request seeds were removed. MTP-1 speculative decoding added 8–19% on the 2B at large batch; on the 9B it was faster on FP8 and slower on BF16 when little KV-cache memory was left. |
 
 **Main finding:** Weak-model data beats no fine-tuning: 28.6% vs. 23.8% four-shot, and that gap is supported. The weak-vs-strong student gap is +1.7 points and is not. The data is clearer than the students: 2.5× as many distinct correct solutions from the 2B, coverage almost tied, and a +6.1 point false-positive gap. On this L4 the hardware match is 7.4 weak samples per strong sample at BF16, and about 3.2 once the 9B runs in FP8 at a larger batch.
 
@@ -119,7 +119,7 @@ The recipe checks close two particular explanations. SE sees its data for about 
 
 The serving result does not depend on that uncertainty. At BF16 defaults the L4 sells weak-model samples more cheaply than the FLOP ratio says, because the 9B model is memory-bound: the KV cache holds only a handful of long sequences. FP8 and INT4 remove most of that penalty for the 9B (about 3–4× tokens/s) and buy only 3–4% on the 2B, which is already compute-bound. INT4 and FP4 lower 2B accuracy (−3.8 and −10.1 points). Greedy text is not preserved in any reduced format. A student trained on 9B FP8 or INT4 data was not run.
 
-vLLM was the fastest stack. TensorRT-LLM served the 2B at about 0.76× a vLLM control and the 9B BF16 load did not fit. SGLang’s early deficit on the 9B was mostly memory. Speculative decoding left the 2B nearly flat and made the 9B slower, despite acceptance around 0.93, because the draft head takes KV-cache room the batch needs.
+vLLM was the fastest stack. TensorRT-LLM served the 2B at about 0.76× a vLLM control and the 9B BF16 load did not fit. SGLang first looked about 2× slower than vLLM. Profiling (experiments 16 and 18) traced most of that to our benchmark client, which sent a per-request seed; SGLang 1.0 handles seeded requests with a slow sampler that sorts the whole vocabulary every step. Without seeds, SGLang reaches 0.80–0.90× of vLLM on the 2B, and on the 9B it is still capped at about 10 running requests by memory. MTP-1 speculative decoding added only 8–19% on the 2B at large batch. On the 9B in BF16 it was slower at 16–32 in flight despite acceptance around 0.93. Experiment 17 found that this slowdown tracks how much memory is left for the KV cache: on FP8, where the cache has far more room, MTP-1 was 39–51% faster. That is one run per setting, so it is evidence rather than proof. Even so, plain FP8 decoding at 128 in flight beats the best MTP-1 setting, so speculation stays off for bulk generation.
 
 What the midpoint already showed, and the final setup was built to avoid: a student that outscores its weak teacher does not gain from that teacher’s traces. Qwen3-1.7B fell from 46.2% to 39.8% (WC) and 43.8% (SE) zero-shot on a 50-problem pilot. The 0.8B student is the largest one we could fully fine-tune at sequence length 1,024 in 24 GB.
 
