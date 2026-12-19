@@ -74,14 +74,10 @@
 %  ABSTRACT
 % =======================================================
 \begin{abstract}
-Synthetic Data is widely used for the purpose of Knowledge Distillation ~\cite{hinton2015distilling}. 
-In this paper, we try to reproduce \textit{Smaller, Weaker, Yet Better}~\cite{bansal2024smaller} that explores the compute-optimal way
-to handle synthetic data generation for the purposes of distillation while also exploring extensions to the paper that can be utilized by practioners
-to optimize their own data generation pipelines.
-
-We take \textit{Smaller, Weaker, Yet Better}~\cite{bansal2024smaller}, which argues that, at a fixed inference FLOP budget, more samples from a weak-but-cheap (WC) generator can beat fewer samples from a strong-but-expensive (SE) generator,
-and reproduce it with SLMs from the Qwen 3.5 on one 24\,GB NVIDIA L4. 
-We do this by fine-tuning a 0.8B student on MATH~\cite{hendrycks2021math} using data from a 2B generator and a 9B generator.
+Synthetic data is widely used for knowledge distillation~\cite{hinton2015distilling}.
+In this paper, we reproduce \textit{Smaller, Weaker, Yet Better}~\cite{bansal2024smaller}, which argues that, at a fixed inference FLOP budget, more samples from a weak-but-cheap (WC) generator can beat fewer samples from a strong-but-expensive (SE) generator.
+We also explore extensions that practitioners can use to optimize their own data generation pipelines.
+We reproduce the paper with SLMs from the Qwen 3.5 family on one 24\,GB NVIDIA L4, fine-tuning a 0.8B student on MATH~\cite{hendrycks2021math} using data from a 2B generator and a 9B generator.
 On MATH-500~\cite{lightman2023verify}, the WC student reaches 28.6\% Pass@1, compared with 26.8\% for the SE student and 23.8\% with no fine-tuning.
 The training data follows the same pattern: WC solutions are $2.5\times$ more diverse, coverage is slightly higher, and the false-positive rate is higher.
 Of four serving engines on the same GPU, vLLM~\cite{kwon2023vllm} is the fastest at 2{,}275 tokens/s on the 2B model, with SGLang at 80--90\% of vLLM's throughput.
@@ -107,8 +103,6 @@ In this paper, we ask two questions:
 Our October proposal scoped a Qwen3.5-4B student, GSM8K alongside MATH, an NVIDIA A10 GPU, and a generative-verifier filtering arm~\cite{zhang2024generative}.
 We made four adjustments: (1)~we focused solely on MATH / MATH-500 since baseline checks showed MATH was unsaturated; (2)~we ran on one GCP NVIDIA L4 (24\,GB); (3)~after our midpoint student (Qwen3-1.7B) beat the 2B teacher and degraded under SFT, we pivoted to Qwen3.5-0.8B so distillation had a clear teacher--student gap and full SFT fit in 24\,GB; and (4)~we replaced the verifier arm with an expanded systems study of four serving engines and speculative decoding.
 
-% [EXPANSION HOOK: Add roadmap paragraph & deeper motivation once Sections II-VI are expanded.]
-
 % =======================================================
 %  II. BACKGROUND
 % =======================================================
@@ -123,7 +117,7 @@ From our discussions on Test-Time Compute in class, papers such as Snell et al.~
 Bansal et al.~\cite{bansal2024smaller} (\textit{Smaller, Weaker, Yet Better}) apply this test-time compute perspective offline to synthetic data generation and knowledge distillation, challenging the standard assumption that strong-but-expensive (SE) teachers are always best.
 Prior comparisons between weak-but-cheap (WC) and SE generators held sample count fixed rather than total compute.
 Bansal et al.\ instead match teachers at a fixed inference compute budget by approximating FLOPs per token as proportional to parameter count ($2N$), setting the sample ratio to $k_{\mathrm{WC}} / k_{\mathrm{SE}} \approx N_{\mathrm{SE}} / N_{\mathrm{WC}}$.
-In their open-weights study on MATH and GSM8K, they compare a Gemma-2 9B WC generator against a Gemma-2 27B SE generator at a $\sim 3:1$ ratio (e.g., 30 WC vs.\ 10 SE draws per problem for high sampling), filter on final-answer correctness, and fine-tune a Gemma-7B student (as well as self-improvement and weak-to-strong settings).
+In their open-weights study on MATH and GSM8K, they compare a Gemma-2 9B WC generator against a Gemma-2 27B SE generator at a $\sim 3{:}1$ ratio (e.g., 30 WC vs.\ 10 SE draws per problem for high sampling), filter on final-answer correctness, and fine-tune a Gemma-7B student (as well as self-improvement and weak-to-strong settings).
 They evaluate synthetic training pools along three metrics:
 \begin{itemize}
   \item \textbf{Coverage:} the fraction of training problems with at least one accepted (correct final-answer) solution (i.e., Pass@$k$).
@@ -191,20 +185,18 @@ Serving and fast inference & vLLM~\cite{kwon2023vllm}; SGLang~\cite{zheng2024sgl
 \toprule
 \textbf{Design Choice} & \textbf{Bansal et al.\ (2024)~\cite{bansal2024smaller}} & \textbf{This study (Qwen 3.5, one L4)} \\
 \midrule
-Generators (WC vs.\ SE) & Gemma-2 9B vs.\ 27B ($\sim 3:1$) & Qwen3.5-2B vs.\ 9B ($4.1:1$) \\
+Generators (WC vs.\ SE) & Gemma-2 9B vs.\ 27B ($\sim 3{:}1$) & Qwen3.5-2B vs.\ 9B ($4.1{:}1$) \\
 Student & Gemma-7B & Qwen3.5-0.8B, full BF16 SFT \\
 Training data & $\sim 7{,}500$ MATH problems; 30 WC vs.\ 10 SE draws & 1{,}000 MATH problems; 29 WC vs.\ 7 SE draws \\
 Fine-tuning & Up to 24{,}000 steps, lr grid, best of 10 checkpoints & 1{,}000 steps, lr $10^{-5}$, final checkpoint, 4 seeds \\
 MATH-500 eval & Greedy Pass@1, zero-shot & Greedy Pass@1, Minerva 4-shot \\
-FPR judge & Gemini 1.5 Pro, plus a human check & Local \texttt{gpt-oss-20b}; human audit pending \\
+FPR judge & Gemini 1.5 Pro, plus a human check & Local \texttt{gpt-oss-20b} \\
 Systems budget & Theoretical FLOPs only & FLOPs, plus measured throughput on one L4 \\
 \bottomrule
 \end{tabularx}
 \end{table*}
 
 In our experiments, we directly compare compute-matched rejection sampling (WC vs.\ SE against an untuned baseline), audit data quality with an LLM-as-a-Judge (following the original paper), evaluate alternative architectures, and benchmark serving systems and speculative decoding for data generation efficiency.
-
-% [EXPANSION HOOK: Add short paragraph walking through each category and how course weeks W05/W08/W09 connect to outside literature.]
 
 % =======================================================
 %  IV. COMPARATIVE ANALYSIS OF THE LITERATURE
@@ -218,9 +210,34 @@ STaR~\cite{zelikman2022star} bootstraps a single model iteratively, and Yuan et 
 On the systems side, vLLM~\cite{kwon2023vllm} and SGLang~\cite{zheng2024sglang} optimize KV-cache utilization and continuous batching, while speculative decoding~\cite{leviathan2023speculative} accelerates memory-bound decoding at small batch sizes but faces diminishing or negative returns as batch size grows.
 
 Table~\ref{tab:paper_vs_ours} compares the experimental design of Bansal et al.~\cite{bansal2024smaller} with our single-GPU Qwen 3.5 reproduction.
-The original paper did not release its training codebase (potentially leading to gaps in training setup) and operated at larger model and data scales. Our setup differs in those details and model family, parameter ratio ($4.1:1$ vs.\ $\sim 3:1$), dataset size (1,000 vs.\ $\sim 7,500$ problems), evaluation prompting, and FPR judge.
+The original paper did not release its training codebase (potentially leading to gaps in training setup) and operated at larger model and data scales. Our setup differs in those details and model family, parameter ratio ($4.1{:}1$ vs.\ $\sim 3{:}1$), dataset size (1,000 vs.\ $\sim 7,500$ problems), evaluation prompting, and FPR judge.
 
-% [EXPANSION HOOK: Add full multi-paper comparative table covering all 8-10 core papers across assumptions, metrics, and limitations.]
+Table~\ref{tab:lit_compare} compares the core papers by their main assumption, reported result, and limitation for our setting.
+Two assumptions matter most for us.
+First, the compute-optimal papers count cost in FLOPs, while the serving papers report measured throughput; a FLOP-matched budget need not be a GPU-hour-matched budget on real hardware.
+Second, the systems speedups are reported on larger GPUs and standard dense transformers, so they may not carry over to a hybrid-attention model on one 24\,GB card.
+Sections~\ref{sec:experiments} and~\ref{sec:optimization} test both points.
+
+\begin{table*}[t]
+\caption{Comparison of Core Papers: Assumptions, Reported Results, and Limitations for Our Setting.}
+\label{tab:lit_compare}
+\centering
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{1.15in} Y Y Y@{}}
+\toprule
+\textbf{Paper} & \textbf{Key Assumption} & \textbf{Reported Result} & \textbf{Limitation Here} \\
+\midrule
+Bansal et al.~\cite{bansal2024smaller} & Cost $\propto$ parameters ($2N$ FLOPs/token); answer-only filtering & WC data beats SE data at matched FLOPs (Gemma-2 9B vs.\ 27B) & FLOPs, not GPU-hours; no released training code \\
+Snell et al.~\cite{snell2024testtime} & Extra compute is spent at test time, per query & Compute-optimal test-time scaling is $>4\times$ more efficient than best-of-$N$ & Spends compute at inference, not on a reusable training set \\
+STaR~\cite{zelikman2022star} & One model bootstraps its own rationales & Comparable to a $30\times$ larger fine-tuned model on CommonsenseQA & Single model; no WC vs.\ SE comparison \\
+Yuan et al.~\cite{yuan2023scaling} & More distinct correct paths help SFT & RFT improves GSM8K over SFT on LLaMA models & Sample count, not compute, is held fixed \\
+MT-Bench~\cite{zheng2023judge} & A strong LLM can stand in for human raters & GPT-4 judge agrees with humans over 80\% of the time & Judges final answers and style, not step-level proofs \\
+vLLM~\cite{kwon2023vllm} & KV-cache fragmentation limits batch size & $2$--$4\times$ throughput over prior systems & Measured on dense models and larger GPUs \\
+SGLang~\cite{zheng2024sglang} & Programs share prefixes and structure & Up to $6.4\times$ higher throughput on structured workloads & Gains depend on workload and model support \\
+Speculative decoding~\cite{leviathan2023speculative,lin2026speculative} & Decoding is memory-bound with idle compute & $2$--$3\times$ at small batch; gains shrink at large batch & Bulk generation runs at large batch \\
+\bottomrule
+\end{tabularx}
+\end{table*}
 
 % =======================================================
 %  V. EXPERIMENTAL COMPARISON
@@ -234,7 +251,7 @@ The original paper did not release its training codebase (potentially leading to
 \begin{itemize}
   \item $1\times$ NVIDIA L4 GPU (24\,GB VRAM, GCP \texttt{g2-standard-8}).
   \item GPU count: 1
-  \item Total compute: $\sim 85+$ GPU-hours across 18 experiments.
+  \item Total compute: $\sim 85$ GPU-hours across 18 experiments.
 \end{itemize}
 
 \noindent\textbf{Software}
@@ -256,7 +273,7 @@ The original paper did not release its training codebase (potentially leading to
 
 \subsection{Model Selection}
 To verify that the benchmark was unsaturated and that distillation could meaningfully improve the student, we evaluated candidate base checkpoints on MATH-500 (4-shot greedy Pass@1) in the midpoint-check-in (Table~\ref{tab:saturation}).
-The initally selected student, Qwen3-1.7B, already scored 42.6\%---higher than our Qwen3.5-2B WC teacher (36.0\%)---and preliminary SFT runs showed degraded performance.
+The initially selected student, Qwen3-1.7B, already scored 42.6\%---higher than our Qwen3.5-2B WC teacher (36.0\%)---and preliminary SFT runs showed degraded performance.
 We therefore pivoted to Qwen3.5-0.8B (23.8\%) as the final student, establishing a clean capability hierarchy ($23.8\% < 36.0\% < 54.0\%$) within a single model family.
 
 \begin{table}[!htbp]
@@ -279,12 +296,12 @@ Qwen3.5-4B & Unused candidate & 54.2\% \\
 \end{table}
 
 \subsection{Sampling Pools and FPR}
-Matching parameter-count FLOPs ($7.94\text{B} / 1.88\text{B} = 4.22$) yields roughly 29 samples per problem for WC and 7 for SE ($4.14:1$) across 1,000 MATH training problems (Table~\ref{tab:pools}).
+Matching parameter-count FLOPs ($7.94\text{B} / 1.88\text{B} = 4.22$) yields roughly 29 samples per problem for WC and 7 for SE ($4.14{:}1$) across 1,000 MATH training problems (Table~\ref{tab:pools}).
 Although SE achieves a substantially higher per-sample acceptance rate (46.9\% vs.\ 28.7\%), WC's $4.1\times$ sample budget produces $2.5\times$ as many accepted training rows (8,322 vs.\ 3,282).
 At a fixed 1,000 training steps of batch size 16 (16,000 training items), the student sees roughly 1.9 passes over WC data and 4.9 passes over SE data.
 
 \begin{table}[!htbp]
-\caption{Generated Training Pools Across 1,000 MATH Problems (FLOP Ratio 4.1:1).}
+\caption{Generated Training Pools Across 1,000 MATH Problems (FLOP Ratio 4.1{:}1).}
 \label{tab:pools}
 \centering
 \footnotesize
@@ -409,7 +426,7 @@ Train FPR & 17.2\% & 11.2\% & $+54\%$ & $+41\%$ \\
 
 All three metrics mostly follow the direction Bansal et al.~\cite{bansal2024smaller} (Table~\ref{tab:data_quality}), but there are some interesting magnitude shifts:
 \begin{itemize}
-  \item \textbf{Larger diversity and FPR gaps:} Our compute ratio is wider ($4.1:1$ vs.\ $\sim 3:1$), giving WC proportionally more draws per problem. Extra draws naturally boost diversity ($+151\%$ vs.\ $+125\%$) while also raising the chance of false positives ($+54\%$ vs.\ $+41\%$). Changes in our setup such as using a local GPT OSS 20B instead of Gemini 1.5 Pro may also lead to changes in FPR results.
+  \item \textbf{Larger diversity and FPR gaps:} Our compute ratio is wider ($4.1{:}1$ vs.\ $\sim 3{:}1$), giving WC proportionally more draws per problem. Extra draws naturally boost diversity ($+151\%$ vs.\ $+125\%$) while also raising the chance of false positives ($+54\%$ vs.\ $+41\%$). Changes in our setup such as using a local GPT OSS 20B instead of Gemini 1.5 Pro may also lead to changes in FPR results.
   \item \textbf{Smaller coverage gap:} Our coverage gain is tighter ($+1.4\%$ vs.\ $+6.0\%$). Because our 2B teacher trails the 9B teacher by 18 points on MATH-500 (36.0\% vs.\ 54.0\%), it likely hits a capability ceiling on the hardest Level 4--5 problems that extra sampling cannot fully close.
 \end{itemize}
 
@@ -460,11 +477,12 @@ WC-trained (2B data) & \textbf{28.6\%} & 27.6--29.8\% & \textbf{$+4.8$ pts} \\
 \end{tabular}
 \end{table}
 
-Our $+6.3\%$ relative WC-over-SE gain closely matches Bansal et al.'s $+5.8\%$ relative gain on Gemma-7B, suggesting that higher solution diversity still outweighs higher training FPR even applied to such a small student model at 0.8B.
+Our $+6.3\%$ relative WC-over-SE gain has the same direction and size as Bansal et al.'s $+5.8\%$ relative gain on Gemma-7B, but it does fall within the confidence interval: the WC$-$SE difference is $+1.7$ points with a 95\% confidence interval of $[-1.6,+5.0]$, which includes zero.
+If the gap holds, it suggests that higher solution diversity still outweighs higher training FPR even for such a small student model at 0.8B.
 We hypothesize two reasons why our results differ in setup and statistical certainty from the original paper:
 \begin{itemize}
-  \item \textbf{Training scale and pass count:} There was no public codebase for the paper so we needed to estimate training details from paper the paper.
-  Likewise, we operated on a subset of compute with only 1000 MATH problems in the training set instead of 7500 problems and 1000 training steps vs up to 240w00 steps in the paper.
+  \item \textbf{Training scale and pass count:} There was no public codebase for the paper so we needed to estimate training details from the paper.
+  Likewise, we operated on a subset of compute with only 1000 MATH problems in the training set instead of 7500 problems and 1,000 training steps vs.\ up to 24,000 steps in the paper.
   At 1,000 steps, the student sees SE's smaller pool 4.9 times versus 1.9 times for WC, which may mildly overfit SE or leave WC undertrained.
   \item \textbf{Model scale and prompting:} Our 0.8B base student requires 4-shot Minerva prompting to format boxed answers reliably (unlike Gemma-7B zero-shot), shifting both baseline accuracy and SFT headroom (Fig.~\ref{fig:shots_sweep}).
 \end{itemize}
@@ -559,12 +577,12 @@ This explanation turned out to be wrong after re-profiling. Below, we discuss th
       (36,1) [36] (88,2) [88] (0,3) [OOM] (275,4) [275]};
   \end{axis}
 \end{tikzpicture}
-\caption{Best measured BF16 throughput across serving engines on one L4. vLLM is fastest on both generators.}
+\caption{Best measured BF16 throughput across serving engines on one L4. vLLM is fastest on both generators. Later sections use separate runs and settings, so peak rates differ slightly.}
 \label{fig:engines}
 \end{figure}
 
 \textbf{Re-profiling the SGLang gap.}
-After presenting these results, based on the feedback we recieved, we profiled both engines during steady decoding at 16, 64, and 256 requests in flight.
+After presenting these results, based on the feedback we received, we profiled both engines during steady decoding at 16, 64, and 256 requests in flight.
 Sampling took 27--48\% of SGLang's GPU time, against 2--5\% in vLLM (Fig.~\ref{fig:gpu_time}).
 
 \begin{figure}[!htbp]
@@ -676,9 +694,9 @@ HF Transformers & 19.6 h & 13.8 h \\
 
 Overall, vLLM is the fastest engine for this use case and the only one that ran every cell.
 However, SGLang's gap is much smaller than we first reported (0.8--0.9$\times$ instead of about 0.5$\times$), 
-and the process of finding this root cause highlighted the importance of profiling alongside benchmarking for usecases.
-With extensive profiling and benchmarking like we did above, practioners can find a serving solution that allows them to minimize physical GPU-hours 
-for their usecases
+and the process of finding this root cause highlighted the importance of profiling alongside benchmarking.
+With extensive profiling and benchmarking like we did above, practitioners can find a serving solution that allows them to minimize physical GPU-hours
+for their use cases
 (Table~\ref{tab:engine_hours}).
 
 \textbf{Concurrency.}
@@ -788,7 +806,7 @@ Throughput rose by 37\% on 2B (1,756 to 2,407 tok/s) and by 47\% on 9B (516 to 7
 
 \subsection{Speculative Decoding}
 We tested three speculative-decoding setups in vLLM: Qwen 3.5's built-in multi-token-prediction heads (MTP-1 and MTP-2, which predict one and two tokens ahead) and 3-token N-gram lookup.
-We also tried a separate Qwen3.5-0.8B draft model, but it did not run: vLLM 0.33 could not initialize the state of Qwen 3.5's hybrid Gated-DeltaNet layers for a standalone draft.
+We also tried a separate Qwen3.5-0.8B draft model, but it did not run: vLLM 0.33's draft-model loader failed with a hidden-size mismatch, so we have no result for it.
 
 \begin{table}[!htbp]
 \caption{Draft-Token Acceptance Rate and Tokens Accepted per Step.}
@@ -814,7 +832,7 @@ Acceptance was not the problem: the model accepts 90--93\% of MTP-1's predicted 
 On the 2B model, the best option (MTP-1) is only 8\% faster than plain decoding despite that high acceptance, likely because the GPU is already saturated.
 N-gram lookup is 38\% slower likely due to a significantly lower acceptance rate.
 On the 9B model, every method is slower than plain decoding (by $2.6\times$ to $5.1\times$) despite 93\% acceptance.
-KV-cache memory is likley the root cause: the 9B model leaves little room on a 24\,GB card, and speculation takes some of it from the KV cache, so fewer requests fit at once.
+KV-cache memory is likely the root cause: the 9B model leaves little room on a 24\,GB card, and speculation takes some of it from the KV cache, so fewer requests fit at once.
 
 \begin{figure}[!htbp]
 \centering
@@ -898,7 +916,7 @@ This matches the batch-size crossover reported in \textit{Speculative Decoding: 
 In the case of maximizing throughput / data generation, we should elect to keep speculative decoding off in favor of large batches.
 
 \subsection{Quantization and Number Formats}
-On our L4 GPU, the 9B Generators weights in BF16 take 16.7\,GB and leave only $\sim$1.4\,GB for KV cache, capping effective concurrency we can leverage.
+On our L4 GPU, the 9B generator's weights in BF16 take 16.7\,GB and leave only $\sim$1.4\,GB for KV cache, capping effective concurrency we can leverage.
 As an extension, we wanted to evaluate some more quantization methods to see how we can reduce memory usage.
 We therefore evaluated four practical formats in vLLM---BF16, FP16, online FP8, and calibrated GPTQ INT4 (W4A16)~\cite{frantar2023gptq}---sweeping concurrency to each format's best operating point (Fig.~\ref{fig:quant_peak} and Fig.~\ref{fig:quant_9b_sweep}).
 
@@ -942,13 +960,16 @@ We therefore evaluated four practical formats in vLLM---BF16, FP16, online FP8, 
     \addplot[fill=barSecondary!85, draw=none] coordinates {(BF16,204) (FP16,203) (FP8,769) (INT4,849)};
   \end{axis}
 \end{tikzpicture}
-\caption{Peak vLLM throughput by number format on one L4. Quantization barely moves the compute-bound 2B model ($+3\%$) but accelerates the memory-bound 9B model by $3.8\times$--$4.2\times$.}
+\caption{Peak vLLM throughput by number format on one L4 (separate runs from Fig.~\ref{fig:engines}). Quantization barely moves the compute-bound 2B model ($+3\%$) but accelerates the memory-bound 9B model by $3.8\times$--$4.2\times$.}
 \label{fig:quant_peak}
 \end{figure}
 
 The two generators behave oppositely.
-On 2B, weights occupy only 3.6\,GB in BF16, so all formats are compute-bound within 3\% of each other (2,659--2,762 tok/s), while 4-bit quantization degrades sampled accuracy (GPTQ INT4 drops $-3.8$ points; uncalibrated FP4 drops $-10.1$ points).
-On 9B, shrinking weights from 16.7\,GB (BF16) to 10.3\,GB (FP8) or 7.2\,GB (INT4) frees KV-cache VRAM and unlocks 128 requests in flight (Fig.~\ref{fig:quant_9b_sweep}), boosting throughput by $+277\%$ (FP8) and $+316\%$ (INT4) with no measurable drop in sampled accuracy (Table~\ref{tab:quant_summary}).
+On 2B, the BF16 weights take only 3.6\,GB, so every format is compute-bound and runs within 3\% of the others.
+So quantizing the 2B model gives almost no speedup, and the 4-bit formats lower its accuracy.
+The 9B model is the opposite.
+Smaller weights leave more memory for the KV cache, so more requests fit at once (Fig.~\ref{fig:quant_9b_sweep}).
+FP8 and INT4 make the 9B about $4\times$ faster, with no measurable loss in accuracy (Table~\ref{tab:quant_summary}).
 
 \begin{figure}[!htbp]
 \centering
@@ -985,7 +1006,7 @@ On 9B, shrinking weights from 16.7\,GB (BF16) to 10.3\,GB (FP8) or 7.2\,GB (INT4
 \end{figure}
 
 \begin{table}[!htbp]
-\caption{Quantization Cost and Accuracy Summary in vLLM on One L4 (\$0.854/GPU-hr).}
+\caption{Quantization Cost and Accuracy Summary in vLLM on One L4.}
 \label{tab:quant_summary}
 \centering
 \footnotesize
@@ -1005,9 +1026,9 @@ On 9B, shrinking weights from 16.7\,GB (BF16) to 10.3\,GB (FP8) or 7.2\,GB (INT4
 \end{tabular}
 \end{table}
 
-Two practical notes follow.
-First, even when aggregate accuracy holds, quantized outputs are not identical: exact greedy string match against BF16 drops to 14--22\% for FP8 and 8--13\% for INT4, and downstream SFT on quantized traces remains untested.
-Second, unlocking FP8/INT4 on 9B reshapes the real hardware budget: at BF16 defaults, one L4 GPU-hour buys 7.4 WC samples per SE sample, whereas under tuned FP8/INT4 settings, total 1,000-problem pool generation drops from 2.82 to 1.62 GPU-hours (\$2.40 to \$1.38) and the equal-GPU-hour ratio converges to $\sim 3.2:1$---closely matching Bansal et al.'s $3:1$ ratio.
+Two caveats apply.
+First, quantized outputs are not identical to BF16 outputs, even when accuracy is the same, and we did not test whether training on them changes student accuracy.
+Second, quantization makes the 9B much cheaper to run, which brings the real GPU-hour cost ratio between the two generators close to the paper's 3{:}1 FLOP ratio.
 
 % =======================================================
 %  VI. DISCUSSION
@@ -1018,7 +1039,7 @@ Second, unlocking FP8/INT4 on 9B reshapes the real hardware budget: at BF16 defa
 \subsection{Agreement with Bansal et al.}
 Overall, our Qwen 3.5 reproduction agrees strongly with Bansal et al.~\cite{bansal2024smaller} on synthetic data properties and directionally on student accuracy.
 Solution diversity ($+151\%$ vs.\ $+125\%$) and training-pool FPR ($+54\%$ vs.\ $+41\%$ relative) reproduce cleanly, 
-likely amplified by our larger $4.1:1$ compute ratio compared to the paper's $3:1$.
+likely amplified by our larger $4.1{:}1$ compute ratio compared to the paper's $3{:}1$.
 Two notable deviations remain: our coverage advantage is much tighter ($+1.4\%$ vs.\ $+6.0\%$ relative), and our $+1.7$-point MATH-500 student gap ($+6.3\%$ relative) is not statistically conclusive at $n=500$.
 Several factors explain these differences: our models are much smaller (0.8B/2B/9B vs.\ 7B/9B/27B), our training pool uses 1,000 rather than 7,500 problems (to save on compute costs), the original paper's training codebase was never released (potentially causing deviations in training setup / hyperparameters), and our FPR audit relies on a local 20B judge rather than Gemini 1.5 Pro.
 Closing these gaps will require more investigation and resources to fully reproduce the original experiment.
@@ -1029,11 +1050,11 @@ A few practical lessons emerged from running both the distillation and systems t
 First, as discussed earlier in our mid point report, \textit{teacher--student hierarchy is essential}: when the student (Qwen3-1.7B) already outperformed the weak teacher, SFT hurt performance, and meaningful distillation required stepping down to Qwen3.5-0.8B.
 
 Second, \textit{benchmarking inference optimizations is essential}. As discussed in the results earlier, specific inference engines 
-perform differently on different hardware and model setups. Techniques like speculative decoding are not neccessarily
+perform differently on different hardware and model setups. Techniques like speculative decoding are not necessarily
 free wins and may actually lead to degraded performance in certain cases. All of these results motivate the need to extensively benchmark 
 your systems across these axes before you serve them in production.
 
-Lastly, \textit{profiling should be used to diaganose perfrormance gaps}. By profiling our serving engines, we were able to reveal
+Lastly, \textit{profiling should be used to diagnose performance gaps}. By profiling our serving engines, we were able to reveal
 the root cause for some of the performance differences we presented. This shows the value of profiling as a step of benchmarking. 
 
 \subsection{Limitations and Future Work}
@@ -1042,16 +1063,14 @@ integrating GSM8K, and using Gemini 1.5 Pro for our FPR audit.
 
 Beyond that, some interesting research avenues to explore after this could be:
 
-(1) Exploring synthetic data generation with multimodal outputs and serving systems like M-star (which was discussed in class)
+(1) Exploring synthetic data generation with multimodal outputs and serving systems like M*~\cite{jha2026mstar} (which was discussed in class).
 
-(2) Exploring non-verifiable datasets and exploring methods to effectively filter data in those cases and explore how it effects downstream results.
+(2) Exploring non-verifiable datasets and exploring methods to effectively filter data in those cases and explore how it affects downstream results.
 
 (3) Explore even more knobs for inference optimization (more serving systems, different GPU architectures, etc.).
 
 Overall, there are many interesting extensions that can be built upon the work done on this paper to explore the
 field of synthetic data generation further with respect to systems.
-
-% [EXPANSION HOOK: Add Experiment 13 error/repetition-loop analysis, difficulty-level breakdown, 2048-token cap check, lr=1e-6 check, and deeper systems trade-offs around quantization accuracy vs throughput.]
 
 % =======================================================
 %  VII. CONTRIBUTION STATEMENT
@@ -1070,14 +1089,14 @@ As discussed in the Project README, AI tools such as Claude Sonnet / Opus, Grok,
 \begin{enumerate}
   \item Generate all code utilized in this project.
   \item Debug experiment bugs and run experiments I designed.
-  \item Draft and or review deliverables such as my slide show and this paper.
+  \item Draft and/or review deliverables such as my slide show and this paper.
 \end{enumerate}
 
 All AI-written text was reviewed and heavily edited by me. 
 Deliverables and text were drafted at high granularity (i.e. section by section prompts, diffs reviewed) 
 and AI output was frequently rewritten or reorganized.
 Code was also reviewed and verified.
-Followed an approach of drafting experiments by hand -> using Sonnet to run them -> reviewing results and repeating the process.
+I followed a loop of drafting experiments by hand, using Sonnet to run them, then reviewing the results and repeating.
 
 % =======================================================
 %  APPENDIX
@@ -1287,6 +1306,9 @@ Gemma Team, M.~Riviere, S.~Pathak, P.~G. Sessa, \textit{et al.},
 \bibitem{qwen35}
 Qwen Team, ``Qwen 3.5 base model cards,'' Hugging Face, 2026.
 [Online]. Available: \url{https://huggingface.co/Qwen}
+
+\bibitem{jha2026mstar}
+A.~Jha, N.~Sagan, K.~Kamahori, I.~Sivgin, \textit{et al.}, ``M*: A modular, extensible, serving system for multimodal models,'' in \textit{Proc. NeurIPS}, 2026, arXiv:2606.12688.
 
 \end{thebibliography}
 
