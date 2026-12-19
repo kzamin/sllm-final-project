@@ -20,7 +20,7 @@
 | Item | Link |
 | --- | --- |
 | Repository | https://github.com/kzamin/sllm-final-project |
-| Final paper | [`deliverables/sllm_final_paper.pdf`](deliverables/sllm_final_paper.pdf) |
+| Final paper | [`deliverables/T12_SLLM_Final_Paper.pdf`](deliverables/T12_SLLM_Final_Paper.pdf) |
 | Final presentation | [`deliverables/T12_SLLM_Final_Presentation.pptx`](deliverables/T12_SLLM_Final_Presentation.pptx) |
 | Experiment tracking | [W&B project `sllm-final-project`](https://forge.coreweave.com/wandb/kzaminm/sllm-final-project) |
 
