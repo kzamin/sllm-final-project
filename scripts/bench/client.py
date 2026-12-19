@@ -62,7 +62,8 @@ async def _one(session, url: str, body: dict, sem: asyncio.Semaphore) -> dict:
 
 async def run_requests(base_url: str, model: str, prompts: list[str], in_flight: int, params: dict,
                        extra: dict, seed_offset: int = 0, deadline_s: float | None = None,
-                       restore_stop: str | None = None, n_samples: int = 1) -> tuple[list[dict], float]:
+                       restore_stop: str | None = None, n_samples: int = 1,
+                       seeded: bool = True) -> tuple[list[dict], float]:
     """Send all prompts with at most ``in_flight`` outstanding. Returns results and wall seconds.
 
     seed_offset: added to each request's seed, so repeats of a cell are different samples.
@@ -71,6 +72,8 @@ async def run_requests(base_url: str, model: str, prompts: list[str], in_flight:
     restore_stop: some engines trim the stop string from the text; append it when the request stopped on a stop
         and the text lacks it (grading needs ". I hope" after the answer). Raw text is kept as text_raw.
     n_samples: number of parallel completions requested per prompt (OpenAI ``n`` field; default 1).
+    seeded: send a per-request ``seed``. SGLang 1.0 forces its slow torch sampler (full-vocabulary sort) for any
+        request with a seed, whatever ``--sampling-backend`` says (experiment 16); False leaves sampling unseeded.
     """
     body_base = {"model": model, "stream": True, "stream_options": {"include_usage": True}, **params, **extra}
     if int(n_samples) > 1:
@@ -81,7 +84,7 @@ async def run_requests(base_url: str, model: str, prompts: list[str], in_flight:
     async with aiohttp.ClientSession(timeout=timeout, connector=conn) as session:
         t0 = time.perf_counter()
         tasks = [asyncio.ensure_future(_one(session, f"{base_url}/v1/completions",
-                                            {**body_base, "prompt": p, "seed": seed_offset + i}, sem))
+                                            {**body_base, "prompt": p, **({"seed": seed_offset + i} if seeded else {})}, sem))
                  for i, p in enumerate(prompts)]
         if deadline_s is None:
             results = list(await asyncio.gather(*tasks))

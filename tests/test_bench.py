@@ -845,3 +845,59 @@ def test_vllm_draft_shim_bypasses_qwen35_mtp_and_stays_picklable(monkeypatch, tm
     assert env_shim["SLLM_STANDALONE_DRAFT"] == "1"
     assert env_shim["PYTHONPATH"].split(":")[0].endswith("scripts/bench/draft_shim")
     assert Path(env_shim["PYTHONPATH"].split(":")[0], "sitecustomize.py").is_file()
+
+
+def test_profile_mount_and_trace_summary(tmp_path):
+    from scripts.bench.profile_trace import cuda_graph_notes, summarize_trace
+
+    prof = tmp_path / "profiles"
+    cmd = Server("sglang_docker", "m", tmp_path / "s.log", profile_dir=prof,
+                 extra_env={"SGLANG_DISABLE_CUDA_GRAPH": "1"}).command()
+    assert f"{prof.resolve()}:/profiles" in cmd
+    assert "SGLANG_TORCH_PROFILER_DIR=/profiles" in cmd
+    assert "SGLANG_DISABLE_CUDA_GRAPH=1" in cmd
+    assert "--admin-api-key" in cmd
+    vcmd = Server("vllm", "m", tmp_path / "v.log", profile_dir=prof).command()
+    cfg = json.loads(vcmd[vcmd.index("--profiler-config") + 1])
+    assert cfg["profiler"] == "torch" and cfg["torch_profiler_dir"] == str(prof.resolve())
+    assert "--profiler-config" not in Server("vllm", "m", tmp_path / "v2.log").command()
+    plain = Server("sglang_docker", "m", tmp_path / "p.log").command()
+    assert "/profiles" not in plain
+
+    trace = tmp_path / "trace.json"
+    trace.write_text(json.dumps({"traceEvents": [
+        {"ph": "X", "cat": "kernel", "name": "gdn_kernel", "dur": 300},
+        {"ph": "X", "cat": "kernel", "name": "gdn_kernel", "dur": 100},
+        {"ph": "X", "cat": "kernel", "name": "attn", "dur": 50},
+        {"ph": "X", "cat": "cpu_op", "name": "aten::add", "dur": 9999},
+    ]}))
+    summary = summarize_trace(trace)
+    assert summary["n_kernels"] == 3
+    assert summary["top_kernels"][0]["name"] == "gdn_kernel"
+    assert summary["top_kernels"][0]["share"] == 0.8889
+    notes = cuda_graph_notes("Capture cuda graph bs [1, 2, 4, 48]\nready\n")
+    assert notes["max_batch"] == 48 and notes["batches"] == [1, 2, 4, 48]
+
+
+def test_analyze_trace_busy_fraction_and_categories(tmp_path):
+    from scripts.bench.profile_trace import analyze_trace, kernel_category
+
+    ev = lambda cat, name, ts, dur: {"ph": "X", "cat": cat, "name": name, "ts": ts, "dur": dur}  # noqa: E731
+    trace = tmp_path / "t.json"
+    trace.write_text(json.dumps({"traceEvents": [
+        ev("kernel", "chunk_gated_delta_rule_fwd", 0, 400),
+        ev("kernel", "cutlass_80_gemm_bf16", 400, 400),     # back to back: no gap
+        ev("kernel", "flash_fwd_splitkv", 1000, 100),       # 200 us gap before it
+        ev("gpu_memcpy", "Memcpy DtoH", 1100, 10),
+        ev("cuda_runtime", "cudaGraphLaunch", 0, 30),
+        ev("cuda_runtime", "cudaGraphLaunch", 500, 30),
+        ev("cpu_op", "aten::add", 0, 9999),
+    ]}))
+    r = analyze_trace(trace)
+    assert r["window_ms"] == 1.11 and r["gpu_busy_ms"] == 0.91
+    assert r["gpu_busy_frac"] == round(910 / 1110, 4)
+    assert r["gap_us"]["max"] == 200.0 and r["gpu_idle_by_gap_ms"]["100us_1ms"] == 0.2
+    assert r["graph_launches"] == 2 and r["kernels_per_graph_launch"] == 2.0
+    assert r["categories"]["linear_attn_gdn"]["calls"] == 1 and r["categories"]["gemm"]["calls"] == 1
+    assert r["categories"]["attention"]["calls"] == 1
+    assert kernel_category("void at::native::vectorized_elementwise_kernel") == "elementwise_other"

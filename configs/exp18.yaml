@@ -1,0 +1,63 @@
+# Experiment 18: is the SGLang gap a per-request-seed artifact?
+# Experiment 16 profiling: with the production sampler SGLang spends 27-48% of decode GPU time in sampling
+# (full-vocabulary radix sort + argmax/log/div), vLLM 2-5%. The SGLang source shows the cause: any request that carries
+# a `seed` is forced onto the torch sampler whatever --sampling-backend says (experiment 16's FlashInfer variant
+# was identical to default, 641/945 vs 641/942 tok/s). Our benchmark client has sent seed=i on every request since
+# experiment 7. Data generation does not need per-request seeds. This run repeats the engine comparison with and
+# without seeds, three runs per cell, with each engine's prefix/radix cache off and on.
+# MATH-500 is not the workload; same bench production prompt as experiments 8, 12, 15, 16. No MATH-2500.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+jobs:
+  e18_seed_2b:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 9000
+    deadline_s: 420
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 32}
+    variants:
+      - {name: sgl_seeded, format: bf16, engine: sglang_docker, models: ["2b"], problem_limit: 64,
+         in_flight_levels: [32, 256], repeats: 3, modes: [production], seeded: true,
+         extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--max-running-requests", "256"]}
+      - {name: sgl_noseed, format: bf16, engine: sglang_docker, models: ["2b"], problem_limit: 64,
+         in_flight_levels: [32, 256], repeats: 3, modes: [production], seeded: false,
+         profile: true, profile_mode: steady, profile_prefill: false, profile_at: [32, 256],
+         extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--max-running-requests", "256"]}
+      - {name: vllm_pcoff_seeded, format: bf16, engine: vllm, models: ["2b"], enable_prefix_caching: false,
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 64,
+         in_flight_levels: [32, 256], repeats: 3, modes: [production], seeded: true}
+      - {name: vllm_pcoff_noseed, format: bf16, engine: vllm, models: ["2b"], enable_prefix_caching: false,
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 64,
+         in_flight_levels: [32, 256], repeats: 3, modes: [production], seeded: false,
+         profile: true, profile_mode: steady, profile_prefill: false, profile_at: [32, 256]}
+      - {name: vllm_pcon_noseed, format: bf16, engine: vllm, models: ["2b"], enable_prefix_caching: true,
+         max_num_seqs: 512, max_num_batched_tokens: 0, problem_limit: 64,
+         in_flight_levels: [32, 256], repeats: 3, modes: [production], seeded: false}
+      - {name: sgl_radixon_noseed, format: bf16, engine: sglang_docker, models: ["2b"], problem_limit: 64,
+         in_flight_levels: [32, 256], repeats: 3, modes: [production], seeded: false,
+         extra_args: ["--mamba-ssm-dtype", "bfloat16", "--max-running-requests", "256"]}
+
+  e18_seed_9b:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 5400
+    deadline_s: 420
+    models:
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 2, in_flight: 16}
+    variants:
+      - {name: vllm9b_seeded, format: bf16, engine: vllm, models: ["9b"], max_num_seqs_try: {9b: [64, 32]},
+         max_num_batched_tokens: 2048, problem_limit: 32, in_flight_levels: [8, 16], repeats: 2,
+         modes: [production], seeded: true}
+      - {name: vllm9b_noseed, format: bf16, engine: vllm, models: ["9b"], max_num_seqs_try: {9b: [64, 32]},
+         max_num_batched_tokens: 2048, problem_limit: 32, in_flight_levels: [8, 16], repeats: 2,
+         modes: [production], seeded: false}
+      - {name: sgl9b_seeded, format: bf16, engine: sglang_docker, models: ["9b"], problem_limit: 32,
+         in_flight_levels: [8, 16], repeats: 2, modes: [production], seeded: true,
+         extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--mem-fraction-static", "0.84"]}
+      - {name: sgl9b_noseed, format: bf16, engine: sglang_docker, models: ["9b"], problem_limit: 32,
+         in_flight_levels: [8, 16], repeats: 2, modes: [production], seeded: false,
+         extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--mem-fraction-static", "0.84"]}

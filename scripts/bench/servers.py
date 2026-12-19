@@ -7,6 +7,7 @@ import re
 import signal
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -39,7 +40,8 @@ class Server:
                  speculative_config: dict | None = None, quantization: str | None = None,
                  max_num_batched_tokens: int | None = None, llm_api_options: dict | None = None,
                  dtype: str = "bfloat16", enable_prefix_caching: bool = True,
-                 max_seq_len: int = 4096, standalone_draft: bool = False) -> None:
+                 max_seq_len: int = 4096, standalone_draft: bool = False,
+                 profile_dir: Path | None = None, extra_env: dict | None = None) -> None:
         self.engine, self.model, self.log_path = engine, model, log_path
         self.dtype = dtype
         self.enable_prefix_caching = bool(enable_prefix_caching)
@@ -51,6 +53,10 @@ class Server:
         # None: 4096 whenever max_num_seqs is set (Experiment 7's production setting); 0: leave the engine default.
         self.max_num_batched_tokens = max_num_batched_tokens
         self.llm_api_options = llm_api_options
+        self.profile_dir = Path(profile_dir) if profile_dir else None
+        # SGLang 1.0 refuses /start_profile (403) unless the server has an admin key and the request sends it.
+        self.admin_key = "sllm-profile" if profile_dir and engine in ("sglang", "sglang_docker") else None
+        self.extra_env = {str(k): str(v) for k, v in (extra_env or {}).items()}
         self.proc: subprocess.Popen | None = None
         self.port = PORTS[engine]
         self.base_url = f"http://127.0.0.1:{self.port}"
@@ -74,6 +80,15 @@ class Server:
                 cmd += ["--quantization", self.quantization]
             if self.speculative_config:
                 cmd += ["--speculative-config", json.dumps(self.speculative_config, separators=(",", ":"))]
+            if self.profile_dir:
+                # vLLM 0.33 serves /start_profile and /stop_profile only with --profiler-config
+                # (VLLM_TORCH_PROFILER_DIR no longer enables it; the endpoints returned 404 in experiment 15).
+                self.profile_dir.mkdir(parents=True, exist_ok=True)
+                cmd += ["--profiler-config", json.dumps({
+                    "profiler": "torch", "torch_profiler_dir": str(self.profile_dir.resolve()),
+                    "torch_profiler_with_stack": False, "torch_profiler_record_shapes": False,
+                    "torch_profiler_use_gzip": True, "torch_profiler_dump_cuda_time_total": True,
+                }, separators=(",", ":"))]
             return cmd + self.extra_args
         if self.engine == "sglang":
             return [SGLANG_PY, "-m", "sglang.launch_server", "--model-path", m, "--port", str(self.port),
@@ -84,10 +99,19 @@ class Server:
         if self.engine == "sglang_docker":
             # Official image: nvcc, FlashInfer and the engine's own defaults. Only required flags are set here;
             # everything else a variant changes is in extra_args.
+            docker_extra: list[str] = []
+            env = dict(self.extra_env)
+            if self.profile_dir:
+                self.profile_dir.mkdir(parents=True, exist_ok=True)
+                docker_extra += ["-v", f"{self.profile_dir.resolve()}:/profiles"]
+                env.setdefault("SGLANG_TORCH_PROFILER_DIR", "/profiles")
+            for key, value in env.items():
+                docker_extra += ["-e", f"{key}={value}"]
             return ["docker", "run", "--rm", "--gpus", "all", "--ipc=host", "--network=host", *HF_MOUNT,
-                    "--name", DOCKER_NAME[self.engine], SGLANG_IMAGE,
+                    *docker_extra, "--name", DOCKER_NAME[self.engine], SGLANG_IMAGE,
                     "python3", "-m", "sglang.launch_server", "--model-path", m, "--host", "127.0.0.1",
                     "--port", str(self.port), "--dtype", "bfloat16", "--context-length", str(self.max_seq_len),
+                    *(["--admin-api-key", self.admin_key] if self.admin_key else []),
                     *self.extra_args]
         if self.engine == "trtllm":
             opts: list[str] = []
@@ -123,6 +147,7 @@ class Server:
 
     def subprocess_env(self) -> dict[str, str]:
         env = {**os.environ, "VLLM_USE_FLASHINFER_SAMPLER": "0"}
+        env.update(self.extra_env)
         if self.engine == "vllm" and self.standalone_draft:
             shim_dir = str(Path(__file__).resolve().parent / "draft_shim")
             repo_root = str(Path(__file__).resolve().parents[2])
@@ -213,6 +238,21 @@ class Server:
 
 
     # ---- diagnostics used by the variant benchmark (Experiment 8) -------------------------------------
+
+    def post_json(self, path: str, payload: dict | None, timeout: float = 60) -> tuple[int, str]:
+        """POST a JSON body. Returns (status, body). Status 0 means the connection failed."""
+        data = None if payload is None else json.dumps(payload).encode()
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        if self.admin_key:
+            headers["Authorization"] = f"Bearer {self.admin_key}"
+        req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read(4000).decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read(800).decode("utf-8", "replace")
+        except Exception as exc:
+            return 0, repr(exc)[:400]
 
     def metrics_text(self) -> str:
         return get(f"{self.base_url}/metrics", 10) or ""

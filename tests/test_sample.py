@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from sllm.data import collapse_ws, contamination_split, dumps_jsonl, problem_seed
-from sllm.sample import run_job
+from sllm.sample import needs_text_only, run_job
 from sllm.storage import Storage
 
 
@@ -279,3 +279,14 @@ def test_offset_and_limit_select_a_later_slice(tmp_path):
     assert manifest["n_samples"] == 4
     assert manifest["output_tokens"] == 8
     assert "load_seconds" in manifest and "speed_settings" in manifest
+
+
+def test_needs_text_only_covers_gemma3_vision_sizes():
+    assert needs_text_only("Qwen/Qwen3.5-9B-Base")
+    assert needs_text_only("google/gemma-3-4b-pt")
+    assert needs_text_only("google/gemma-3-12b-pt")
+    assert needs_text_only("google/gemma-3-27b-pt")
+    assert not needs_text_only("google/gemma-3-1b-pt")
+    assert not needs_text_only("google/gemma-3-270m")
+    assert not needs_text_only("google/gemma-2-2b")
+    assert not needs_text_only("google/gemma-2-9b")

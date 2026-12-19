@@ -1,0 +1,75 @@
+# Experiment 16: why is SGLang 0.67-0.69x vLLM on one L4 (2B)? Steady-decode and prefill profile.
+# Experiment 15 rejected CUDA-graph coverage (graphs captured to batch 256: no change) and its profiler captured
+# nothing (SGLang 403 without --admin-api-key; vLLM 404 without --profiler-config). Smoke profiles on the same VM
+# (synthetic prompts, plumbing check) showed: prefill is faster on SGLang (13.7k vs 10k prompt tok/s), decode GPU time
+# per step is equal under greedy sampling, and with the production sampler (temperature 0.7, top-k 3) 29-42% of SGLang's
+# GPU time is sampling kernels (argmax/log/div and a full-vocabulary radix sort) against 2-4% for vLLM.
+# This run measures that on the real production prompts, and tests SGLang's other sampling backend.
+# MATH-500 is not the workload; same bench production prompt as experiments 8, 12 and 15. No MATH-2500.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+jobs:
+  e16_steady_2b:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 10800
+    deadline_s: 420
+    models:
+      2b: {name: Qwen/Qwen3.5-2B-Base, requests_per_problem: 4, in_flight: 32}
+    variants:
+      - name: vllm_noprefix
+        format: bf16
+        engine: vllm
+        models: ["2b"]
+        enable_prefix_caching: false
+        max_num_seqs: 512
+        max_num_batched_tokens: 0
+        problem_limit: 64
+        in_flight_levels: [32, 256]
+        repeats: 1
+        modes: [production]
+        profile: true
+        profile_mode: steady
+        profile_at: [16, 64, 256]
+      - name: sgl_default
+        format: bf16
+        engine: sglang_docker
+        models: ["2b"]
+        problem_limit: 64
+        in_flight_levels: [32, 256]
+        repeats: 1
+        modes: [production]
+        profile: true
+        profile_mode: steady
+        profile_at: [16, 64, 256]
+        extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--max-running-requests", "256"]
+      - name: sgl_flashinfer_sampler
+        format: bf16
+        engine: sglang_docker
+        models: ["2b"]
+        problem_limit: 64
+        in_flight_levels: [32, 256]
+        repeats: 1
+        modes: [production]
+        profile: true
+        profile_mode: steady
+        profile_at: [16, 64, 256]
+        extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--max-running-requests", "256",
+                     "--sampling-backend", "flashinfer"]
+      - name: sgl_default_greedy_decode
+        format: bf16
+        engine: sglang_docker
+        models: ["2b"]
+        problem_limit: 16
+        in_flight_levels: [32]
+        repeats: 1
+        modes: [production]
+        profile: true
+        profile_mode: steady
+        profile_prefill: false
+        profile_temperature: 0.0
+        profile_at: [32, 256]
+        extra_args: ["--mamba-ssm-dtype", "bfloat16", "--disable-radix-cache", "--max-running-requests", "256"]

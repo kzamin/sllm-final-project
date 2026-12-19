@@ -62,7 +62,7 @@ if tmux has-session -t run 2>/dev/null; then
 fi
 sudo shutdown -c 2>/dev/null || true
 tmux new-session -d -s run "set -o pipefail; cd ~/work/code && \
-  export WANDB_API_KEY=\\\$(gcloud secrets versions access latest --secret=wandb-api-key --project=$PROJECT) WANDB_PROJECT=sllm-final-project SLLM_SKIP_REPORT=1 SLLM_CONFIG=$CONFIG && \
+  export WANDB_API_KEY=\\\$(gcloud secrets versions access latest --secret=wandb-api-key --project=$PROJECT) WANDB_PROJECT=sllm-final-project SLLM_SKIP_REPORT=1 SLLM_CONTINUE_ON_FAIL='${SLLM_CONTINUE_ON_FAIL:-}' SLLM_CONFIG=$CONFIG && \
   bash scripts/run_midpoint.sh 2>&1 | tee -a ~/work/logs/run.log; echo EXIT \\\$? $CONFIG >> ~/work/logs/run.log; $AFTER"
 sleep 3; tmux ls
 EOF

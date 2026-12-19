@@ -6,7 +6,10 @@ import argparse
 import importlib.metadata
 import inspect
 import json
+import logging
+import os
 import time
+import traceback
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -73,6 +76,20 @@ def _is_qwen35(model_path: str) -> bool:
     return "qwen3.5" in lowered or "qwen3_5" in lowered
 
 
+def needs_text_only(model_path: str) -> bool:
+    """True when the checkpoint has a vision tower that should not be loaded.
+
+    Qwen3.5 and Gemma 3 from 4B up ship a vision encoder. Gemma 3 270M and 1B,
+    and every Gemma 2 checkpoint, are text-only.
+    """
+    lowered = model_path.lower()
+    if _is_qwen35(model_path):
+        return True
+    if "gemma-3" in lowered or "gemma3" in lowered:
+        return any(size in lowered for size in ("-4b", "-12b", "-27b"))
+    return False
+
+
 def _load_vllm(model_path: str, job: dict) -> tuple[Any, dict[str, Any]]:
     """Import and construct vLLM lazily so CPU-only imports remain possible."""
     try:
@@ -94,11 +111,12 @@ def _load_vllm(model_path: str, job: dict) -> tuple[Any, dict[str, Any]]:
     for key in ("max_num_seqs", "max_num_batched_tokens"):
         if job.get(key) is not None:
             kwargs[key] = job[key]
-    if _is_qwen35(model_path):
+    if needs_text_only(model_path):
         # vLLM 0.33 accepts these on EngineArgs through LLM(**kwargs). They are
         # not named parameters of LLM.__init__, so a signature lookup misses them.
         # language_model_only sets every modality limit to 0 and skips the
-        # vision-encoder cache profile, which OOMs an L4 on Qwen3.5.
+        # vision-encoder cache profile, which OOMs an L4 on Qwen3.5 and would
+        # waste memory on Gemma 3 4B.
         accepted = set(inspect.signature(LLM.__init__).parameters)
         try:
             from vllm.engine.arg_utils import EngineArgs
@@ -421,7 +439,17 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     setup_logging(cfg["local"], args.job)
     storage = Storage(cfg["local"], cfg["remote"])
-    return run_job(cfg, storage, args.job, args.limit)
+    try:
+        return run_job(cfg, storage, args.job, args.limit)
+    except Exception:
+        if not os.environ.get("SLLM_CONTINUE_ON_FAIL"):
+            raise
+        logging.getLogger(__name__).exception("job %s failed", args.job)
+        try:
+            storage.write_text_remote(f"runs/{args.job}/FAILED", traceback.format_exc())
+        except Exception:
+            logging.getLogger(__name__).exception("could not write FAILED marker for %s", args.job)
+        return 0
 
 
 if __name__ == "__main__":

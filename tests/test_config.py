@@ -134,3 +134,28 @@ def test_ordered_plan_follows_file_order():
 
 def test_one_shot_prompt_kind():
     assert prompt_kind({"stage": "sample", "prompt": "fewshot_math1"}) == "fewshot_math1"
+
+
+def test_exp14_is_math500_gemma_only():
+    cfg = load_config("configs/exp14.yaml")
+    assert "math_test_extra" not in cfg
+    dumped = json.dumps(cfg)
+    assert "math2500" not in dumped
+    assert "math_test2000" not in dumped
+    plan = [job for stage, job in job_plan(cfg) if stage == "sample"]
+    assert plan == [
+        "e14_gemma3_270m",
+        "e14_gemma3_1b",
+        "e14_gemma2_2b",
+        "e14_gemma3_4b",
+        "e14_gemma2_9b",
+    ]
+    assert get_job(cfg, "e14_gemma2_2b")["model_path"] == "google/gemma-2-2b"
+    assert get_job(cfg, "e14_gemma3_4b")["model_path"] == "google/gemma-3-4b-pt"
+    assert get_job(cfg, "e14_gemma2_2b")["temperature"] == 0.0
+    assert get_job(cfg, "e14_gemma2_2b")["problems"] == "data/math500.jsonl"
+    assert get_job(cfg, "e14_gemma2_9b")["max_num_seqs"] == 2
+    for name in plan:
+        job = get_job(cfg, name)
+        assert job["n"] == 1
+        assert not str(job["model_path"]).startswith("runs/")

@@ -1,0 +1,54 @@
+# Experiment 17: is the 9B MTP-1 slowdown at 16-32 in flight a KV-cache memory effect?
+# Experiment 12 (BF16 only): MTP-1 +60% at 4 in flight, -38% at 16 and -42% at 32. The MTP server had a 10,842-token
+# KV pool (0.82 GiB, at most 5 requests running) against 24,868 tokens (1.37 GiB, 20 running) without MTP.
+# Test: (1) FP8 9B has a 7 GiB KV pool; if MTP-1 still loses at 16-32 there, memory is not the cause.
+#       (2) plain BF16 decoding with the KV pool cut to MTP's size; if it falls to MTP's speed, memory explains it.
+# (3) The same cells without per-request seeds (experiment 16: seeds force SGLang onto a slow sampler; vLLM's
+#     rejection sampler also draws per-request generators in a loop, so seeds could mimic a memory effect).
+# Steady-decode profile (kernel categories, GPU busy fraction) of FP8 with and without MTP at 32 in flight.
+# MATH-500 is not the workload; same bench production prompt as experiments 8 and 12. No MATH-2500.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+jobs:
+  e17_spec9b_kv:
+    stage: bench
+    problems: data/pilot1000.jsonl
+    budget_s: 9000
+    deadline_s: 420
+    models:
+      9b: {name: Qwen/Qwen3.5-9B-Base, requests_per_problem: 2, in_flight: 4}
+    variants:
+      - {name: nospec_fp8_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256]}, max_num_batched_tokens: 2048, problem_limit: 48,
+         in_flight_levels: [4, 16, 32, 64], repeats: 1, modes: [production],
+         profile: true, profile_mode: steady, profile_prefill: false, profile_at: [32]}
+      - {name: mtp1_fp8_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256]}, max_num_batched_tokens: 2048, problem_limit: 48,
+         in_flight_levels: [4, 16, 32, 64], repeats: 1, modes: [production],
+         speculative_config: {method: mtp, num_speculative_tokens: 1},
+         method_fallbacks: [qwen3_next_mtp, qwen3_5_mtp],
+         profile: true, profile_mode: steady, profile_prefill: false, profile_at: [32]}
+      - {name: nospec_bf16_kvmatch_9b, format: bf16, engine: vllm, models: ["9b"],
+         mem_fraction: 0.895, max_num_seqs_try: {9b: [32]}, max_num_batched_tokens: 2048, problem_limit: 32,
+         in_flight_levels: [4, 16, 32], repeats: 1, modes: [production]}
+      - {name: mtp1_bf16_9b, format: bf16, engine: vllm, models: ["9b"],
+         max_num_seqs_try: {9b: [32]}, max_num_batched_tokens: 2048, problem_limit: 32,
+         in_flight_levels: [4, 16, 32], repeats: 1, modes: [production],
+         speculative_config: {method: mtp, num_speculative_tokens: 1},
+         method_fallbacks: [qwen3_next_mtp, qwen3_5_mtp]}
+      - {name: nospec_fp8_noseed_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256]}, max_num_batched_tokens: 2048, problem_limit: 48,
+         in_flight_levels: [4, 16, 32, 64], repeats: 1, modes: [production], seeded: false}
+      - {name: mtp1_fp8_noseed_9b, format: fp8, engine: vllm, models: ["9b"], quantization: fp8, weight_bits: 8,
+         max_num_seqs_try: {9b: [256]}, max_num_batched_tokens: 2048, problem_limit: 48,
+         in_flight_levels: [4, 16, 32, 64], repeats: 1, modes: [production], seeded: false,
+         speculative_config: {method: mtp, num_speculative_tokens: 1},
+         method_fallbacks: [qwen3_next_mtp, qwen3_5_mtp]}
+      - {name: mtp1_bf16_noseed_9b, format: bf16, engine: vllm, models: ["9b"],
+         max_num_seqs_try: {9b: [32]}, max_num_batched_tokens: 2048, problem_limit: 32,
+         in_flight_levels: [4, 16, 32], repeats: 1, modes: [production], seeded: false,
+         speculative_config: {method: mtp, num_speculative_tokens: 1},
+         method_fallbacks: [qwen3_next_mtp, qwen3_5_mtp]}

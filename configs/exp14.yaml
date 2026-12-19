@@ -1,0 +1,74 @@
+# Experiment 14: add Gemma base models that fit one L4 to the saturation table.
+# Same protocol as the midpoint base_* rows: MATH-500, Minerva 4-shot, greedy, one sample.
+# No MATH-2500. No training. A job that cannot load writes runs/<job>/FAILED and the rest continue.
+ordered: true
+remote: ${SLLM_REMOTE:-gs://scaling-llms-513902-sllm}
+local: ${SLLM_LOCAL:-/content/work}
+shard_size: 50
+
+prompts:
+  fewshot_math: minerva4
+  zeroshot: "Problem:\n{problem}\n\nSolution:"
+
+sampling_defaults:
+  temperature: 0.7
+  top_k: 3
+  max_tokens: 1024
+  stop: ["I hope it is correct.", "\n\nProblem:"]
+  include_stop_str_in_output: true
+
+vllm_defaults:
+  max_model_len: 4096
+  gpu_memory_utilization: 0.92
+  enable_prefix_caching: true
+  dtype: bfloat16
+
+# Keys, not raw ids. A non-Qwen id with a slash would be rewritten to runs/<id>.
+models:
+  gemma3_270m: google/gemma-3-270m
+  gemma3_1b: google/gemma-3-1b-pt
+  gemma2_2b: google/gemma-2-2b
+  gemma3_4b: google/gemma-3-4b-pt
+  gemma2_9b: google/gemma-2-9b
+
+jobs:
+  # Smallest first, so a later load failure still leaves finished rows.
+  e14_gemma3_270m:
+    stage: sample
+    model: gemma3_270m
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  e14_gemma3_1b:
+    stage: sample
+    model: gemma3_1b
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  e14_gemma2_2b:
+    stage: sample
+    model: gemma2_2b
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  e14_gemma3_4b:
+    stage: sample
+    model: gemma3_4b
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+  # Gemma 2 9B weights are about 18 GB in BF16, tighter than Qwen3.5-9B (16.7 GiB).
+  e14_gemma2_9b:
+    stage: sample
+    model: gemma2_9b
+    problems: data/math500.jsonl
+    prompt: fewshot_math
+    n: 1
+    temperature: 0.0
+    gpu_memory_utilization: 0.90
+    max_num_seqs: 2
+    max_num_batched_tokens: 4096

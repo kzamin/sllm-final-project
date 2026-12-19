@@ -368,6 +368,9 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                     else:
                         spec_try = None
                     for mns in cands:
+                        profile_dir = None
+                        if variant.get("profile"):
+                            profile_dir = root / "profiles" / f"{variant['name']}_{mkey}"
                         srv = Server(engine, served, root / "server_logs" / f"{variant['name']}_{mkey}.log",
                                      max_num_seqs=mns if engine == "vllm" else None,
                                      mem_fraction=float(pick(variant, "mem_fraction", mkey, 0.92)),
@@ -379,7 +382,9 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                                      dtype=variant.get("dtype", "bfloat16"),
                                      enable_prefix_caching=enable_pc,
                                      max_seq_len=max_seq_len,
-                                     standalone_draft=standalone_draft)
+                                     standalone_draft=standalone_draft,
+                                     profile_dir=profile_dir,
+                                     extra_env=variant.get("extra_env"))
                         srv.stop()
                         try:
                             load = srv.start()
@@ -424,7 +429,7 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                         res, wall = asyncio.run(run_requests(
                             srv.base_url, served, ps, fl, params, srv.extra_body(mode == "sweep"),
                             seed_offset=100000 * rep, restore_stop=restore, deadline_s=deadline,
-                            n_samples=cell_n_samp))
+                            n_samples=cell_n_samp, seeded=bool(variant.get("seeded", True))))
                     spec1, pre1, hit1 = srv.spec_counters(), srv.prefix_counters(), srv.counter("num_preemptions")
                     hit = None
                     if pre0 and pre1 and pre1[1] > pre0[1]:
@@ -442,6 +447,7 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                     row = summarise(cell, res, gs or [None] * len(res), wall, mon, mode != "sweep")
                     row.update(spec_delta(spec0, spec1))
                     row["steady_output_tokens_per_s"] = steady_tokens_per_s(res, wall)
+                    row["seeded"] = bool(variant.get("seeded", True))
                     row["hard_failed_requests"], row["deadline_dropped"] = hard_failures(res)
                     row["preemptions"] = (hit1 - hit0) if hit0 is not None and hit1 is not None else None
                     if mode == "prod_sweep":
@@ -474,6 +480,42 @@ def run_variants(job: dict, job_name: str, storage, root: Path, bench: list[dict
                     if not prod_sweep:
                         break
                     plan = make_plan()  # after the last sweep level: production and greedy at the chosen level
+                if engine == "sglang_docker" or variant.get("profile"):
+                    try:
+                        from scripts.bench.profile_trace import cuda_graph_notes, run_profile_burst, run_steady_profile
+                        log_text = srv.log_path.read_text(errors="replace") if srv.log_path.exists() else ""
+                        summary = {"cuda_graph": cuda_graph_notes(log_text)}
+                        if variant.get("profile") and srv.alive():
+                            levels = [int(x) for x in variant.get("profile_at") or [max(prod_flights)]]
+                            if variant.get("profile_mode") == "steady":
+                                summary.update(run_steady_profile(srv, use_prompts or prompts, levels, profile_dir,
+                                                                  warm_s=float(variant.get("profile_warm_s", 20)),
+                                                                  temperature=variant.get("profile_temperature"),
+                                                                  seeded=bool(variant.get("profile_seeded", variant.get("seeded", True)))))
+                                if variant.get("profile_prefill", True) and srv.alive():
+                                    from scripts.bench.profile_trace import run_prefill_profile
+                                    summary["bursts"].append(run_prefill_profile(srv, use_prompts or prompts, profile_dir,
+                                                                                              seeded=bool(variant.get("profile_seeded", variant.get("seeded", True)))))
+                                for burst in summary.get("bursts", []):  # keep the raw traces next to the summary
+                                    for rel_trace in burst.get("trace_files", []):
+                                        fp = profile_dir / rel_trace
+                                        if fp.is_file() and fp.stat().st_size < 400_000_000:
+                                            try:
+                                                storage.push(f"runs/{job_name}/profiles/{profile_dir.name}/{rel_trace}")
+                                            except Exception:
+                                                traceback.print_exc()
+                            else:
+                                summary.update(run_profile_burst(srv, use_prompts or prompts, levels, profile_dir))
+                            summary["cuda_graph"] = cuda_graph_notes(
+                                srv.log_path.read_text(errors="replace") if srv.log_path.exists() else log_text
+                            )
+                        outp = root / "profiles" / f"{variant['name']}_{mkey}.json"
+                        outp.parent.mkdir(parents=True, exist_ok=True)
+                        outp.write_text(json.dumps(summary, indent=2))
+                        storage.push(f"runs/{job_name}/profiles/{outp.name}")
+                    except Exception as exc:
+                        traceback.print_exc()
+                        err(variant, mkey, f"profile failed: {exc!r}")
                 push_logs(variant, mkey, srv)
             except Exception as exc:
                 traceback.print_exc()
