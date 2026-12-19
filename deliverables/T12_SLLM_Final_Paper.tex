@@ -18,6 +18,7 @@
 \usepackage{tabularx}
 \usepackage{microtype}
 \usepackage{etoolbox}
+\usepackage{float}
 \usepackage{pgfplots}
 \usepgfplotslibrary{groupplots}
 \pgfplotsset{compat=1.17}
@@ -50,6 +51,7 @@
 \definecolor{barMuted}{HTML}{A6ADB5}
 
 \begin{document}
+\raggedbottom
 
 % =======================================================
 %  TITLE & AUTHOR
@@ -81,7 +83,7 @@ We reproduce the paper with SLMs from the Qwen 3.5 family on one 24\,GB NVIDIA L
 On MATH-500~\cite{lightman2023verify}, the WC student reaches 28.6\% Pass@1, compared with 26.8\% for the SE student and 23.8\% with no fine-tuning.
 The training data follows the same pattern: WC solutions are $2.5\times$ more diverse, coverage is slightly higher, and the false-positive rate is higher.
 Of four serving engines on the same GPU, vLLM~\cite{kwon2023vllm} is the fastest at 2{,}275 tokens/s on the 2B model, with SGLang at 80--90\% of vLLM's throughput.
-High-batch speculative decoding adds only 8\% on the 2B model and slows the 9B model by $3\times$--$5\times$.
+At the large batch sizes used for data generation, speculative decoding adds only 8--19\% on the 2B model, and on the 9B it helps or hurts depending on how much memory is left for the KV cache.
 \end{abstract}
 
 % =======================================================
@@ -252,6 +254,7 @@ Speculative decoding~\cite{leviathan2023speculative,lin2026speculative} & Decodi
   \item $1\times$ NVIDIA L4 GPU (24\,GB VRAM, GCP \texttt{g2-standard-8}).
   \item GPU count: 1
   \item Total compute: $\sim 85$ GPU-hours across 18 experiments.
+  \item Repeats: throughput numbers are one run each unless stated. Repeated runs varied by 1--3\%, so we treat differences under about 10\% as noise.
 \end{itemize}
 
 \noindent\textbf{Software}
@@ -267,7 +270,7 @@ Speculative decoding~\cite{leviathan2023speculative,lin2026speculative} & Decodi
 \noindent\textbf{Implementation}
 \begin{itemize}
   \item \textbf{Sampling:} Teachers sample from 1,000 MATH training problems using the Minerva 4-shot prompt (Appendix~\ref{app:prompts}; temp 0.7, top-$k=3$, max 1,024 tokens).
-  \item \textbf{Training:} Full BF16 SFT of the 0.8B student for 1,000 steps (effective batch 16, cosine lr $10^{-5}$) averaged across 4 seeds.
+  \item \textbf{Training:} Full BF16 SFT of the 0.8B student for 1,000 steps (effective batch 16, cosine lr $10^{-5}$) averaged across 4 seeds (the seeds change training order on one fixed sampling draw, so our intervals do not include sampling variance).
   \item \textbf{Evaluation:} Greedy single-sample Pass@1 on MATH-500 (Minerva 4-shot, vLLM BF16).
 \end{itemize}
 
@@ -829,10 +832,9 @@ N-gram (3) & 16.2\% & 1.49 & 12.4\% & 1.37 \\
 
 At production batch sizes, speculation did not help (Fig.~\ref{fig:specdec}, Table~\ref{tab:spec_accept}).
 Acceptance was not the problem: the model accepts 90--93\% of MTP-1's predicted tokens, versus 69--76\% for MTP-2 and only 12--16\% for N-gram.
-On the 2B model, the best option (MTP-1) is only 8\% faster than plain decoding despite that high acceptance, likely because the GPU is already saturated.
+On the 2B model, the best option (MTP-1) is only 8--19\% faster than plain decoding across our runs despite that high acceptance, likely because the GPU is already saturated.
 N-gram lookup is 38\% slower likely due to a significantly lower acceptance rate.
 On the 9B model, every method is slower than plain decoding (by $2.6\times$ to $5.1\times$) despite 93\% acceptance.
-KV-cache memory is likely the root cause: the 9B model leaves little room on a 24\,GB card, and speculation takes some of it from the KV cache, so fewer requests fit at once.
 
 \begin{figure}[!htbp]
 \centering
@@ -874,16 +876,16 @@ KV-cache memory is likely the root cause: the 9B model leaves little room on a 2
     \addplot[fill=barSecondary!85, draw=none] coordinates {(54,1) (83,2) (104,3) (275,4)};
   \end{axis}
 \end{tikzpicture}
-\caption{Speculative decoding in vLLM BF16 at production batch sizes. High token acceptance does not translate to high-batch throughput gains.}
+\caption{Speculative decoding in vLLM BF16 at production batch sizes. High token acceptance does not translate to high-batch throughput gains. Separate runs from Fig.~\ref{fig:mtp_crossover}, so the no-spec rates differ.}
 \label{fig:specdec}
 \end{figure}
 
-This is likely downstream of our large batches to maximize throughput for data generation.
-In a separate sweep, Fig.~\ref{fig:mtp_crossover} shows that on the 9B model MTP-1 is $60\%$ faster at 4 requests in flight (58 to 93 tok/s) but $38$--$42\%$ slower at 16 and 32.
+Speculation helps most at small batches.
+In a separate sweep, Fig.~\ref{fig:mtp_crossover} shows that on the 9B model in BF16 MTP-1 is $60\%$ faster at 4 requests in flight (58 to 93 tok/s) but $38$--$42\%$ slower at 16 and 32.
 The 2B model shows the same trend more gently, with the gain shrinking from $+31\%$ at 16 in flight to $+19\%$ at 256.
 This matches the batch-size crossover reported in \textit{Speculative Decoding: Fact or Myth}~\cite{lin2026speculative}.
 
-\begin{figure}[!htbp]
+\begin{figure}[H]
 \centering
 \begin{tikzpicture}
   \begin{axis}[
@@ -913,14 +915,50 @@ This matches the batch-size crossover reported in \textit{Speculative Decoding: 
 \label{fig:mtp_crossover}
 \end{figure}
 
-In the case of maximizing throughput / data generation, we should elect to keep speculative decoding off in favor of large batches.
+We first guessed that KV-cache memory caused the 9B slowdown, and re-tested this after our presentation.
+On the 9B in FP8, where the smaller weights leave much more room for the KV cache, MTP-1 is 39--51\% faster than plain decoding at 16 and 32 in flight (Fig.~\ref{fig:mtp_fp8}).
+On BF16, the slowdown tracked how much memory was left for the KV cache: in a rerun where vLLM left MTP-1 more KV memory, it was faster than plain decoding instead of slower.
+So speculation is not slower on the 9B by itself; it slows down when it leaves too little room for the KV cache.
+Each setting is one run, so we treat this as evidence rather than proof.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \begin{axis}[
+    ybar, width=6.6cm, height=3.3cm, bar width=11pt,
+    title={\footnotesize\textbf{9B FP8: MTP-1 vs.\ Plain Decoding}},
+    title style={yshift=11pt},
+    xlabel={\scriptsize Requests in flight},
+    ylabel={\scriptsize Output tok/s},
+    ymin=0, ymax=600,
+    symbolic x coords={4, 16, 32, 64},
+    xtick=data,
+    tick label style={font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=south, yshift=1pt},
+    enlarge x limits=0.2,
+    legend columns=2,
+    legend style={at={(0.5,1.02)}, anchor=south, font=\scriptsize, draw=none, fill=none, /tikz/every even column/.append style={column sep=8pt}},
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids=true, grid style={dashed, gray!30},
+  ]
+    \addplot[fill=barMuted!85, draw=none] coordinates {(4,88) (16,239) (32,338) (64,381)};
+    \addplot[fill=barSecondary!85, draw=none] coordinates {(4,134) (16,333) (32,511) (64,469)};
+    \legend{No spec., MTP-1}
+  \end{axis}
+\end{tikzpicture}
+\caption{MTP-1 speculative decoding on 9B FP8, where the KV cache has much more room. MTP-1 is faster at every batch size we tested (one run per bar).}
+\label{fig:mtp_fp8}
+\end{figure}
+
+In the case of maximizing throughput / data generation, we should elect to keep speculative decoding off in favor of large batches. Even on FP8, plain decoding at 128 in flight is faster than the best MTP-1 setting.
 
 \subsection{Quantization and Number Formats}
 On our L4 GPU, the 9B generator's weights in BF16 take 16.7\,GB and leave only $\sim$1.4\,GB for KV cache, capping effective concurrency we can leverage.
 As an extension, we wanted to evaluate some more quantization methods to see how we can reduce memory usage.
 We therefore evaluated four practical formats in vLLM---BF16, FP16, online FP8, and calibrated GPTQ INT4 (W4A16)~\cite{frantar2023gptq}---sweeping concurrency to each format's best operating point (Fig.~\ref{fig:quant_peak} and Fig.~\ref{fig:quant_9b_sweep}).
 
-\begin{figure}[!htbp]
+\begin{figure}[H]
 \centering
 \begin{tikzpicture}
   \begin{axis}[
@@ -971,7 +1009,7 @@ The 9B model is the opposite.
 Smaller weights leave more memory for the KV cache, so more requests fit at once (Fig.~\ref{fig:quant_9b_sweep}).
 FP8 and INT4 make the 9B about $4\times$ faster, with no measurable loss in accuracy (Table~\ref{tab:quant_summary}).
 
-\begin{figure}[!htbp]
+\begin{figure}[H]
 \centering
 \begin{tikzpicture}
   \begin{axis}[
@@ -1005,29 +1043,29 @@ FP8 and INT4 make the 9B about $4\times$ faster, with no measurable loss in accu
 \label{fig:quant_9b_sweep}
 \end{figure}
 
-\begin{table}[!htbp]
-\caption{Quantization Cost and Accuracy Summary in vLLM on One L4.}
+\begin{table}[H]
+\caption{Quantization Throughput and Accuracy Summary in vLLM on One L4.}
 \label{tab:quant_summary}
 \centering
 \footnotesize
 \setlength{\tabcolsep}{3.5pt}
-\begin{tabular}{@{}lcccc@{}}
+\begin{tabular}{@{}lccc@{}}
 \toprule
-\textbf{Model / Format} & \textbf{Weights} & \textbf{Peak tok/s} & \textbf{\$/1k Correct} & \textbf{Acc.\ $\Delta$} \\
+\textbf{Model / Format} & \textbf{Weights} & \textbf{Peak tok/s} & \textbf{Acc.\ $\Delta$} \\
 \midrule
-2B BF16 & 3.6\,GB & 2,671 & \$0.10 & ref. \\
-2B FP8 & 2.4\,GB & 2,744 & \$0.09 & $+0.1$ pts \\
-2B INT4 (GPTQ) & 1.6\,GB & 2,762 & \$0.11 & $-3.8$ pts \\
+2B BF16 & 3.6\,GB & 2,671 & ref. \\
+2B FP8 & 2.4\,GB & 2,744 & $+0.1$ pts \\
+2B INT4 (GPTQ) & 1.6\,GB & 2,762 & $-3.8$ pts \\
 \midrule
-9B BF16 & 16.7\,GB & 204 & \$0.69 & ref. \\
-9B FP8 & 10.3\,GB & 769 & \$0.19 & $-0.7$ pts \\
-9B INT4 (GPTQ) & 7.2\,GB & 849 & \$0.17 & $+1.5$ pts \\
+9B BF16 & 16.7\,GB & 204 & ref. \\
+9B FP8 & 10.3\,GB & 769 & $-0.7$ pts \\
+9B INT4 (GPTQ) & 7.2\,GB & 849 & $+1.5$ pts \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 Two caveats apply.
-First, quantized outputs are not identical to BF16 outputs, even when accuracy is the same, and we did not test whether training on them changes student accuracy.
+First, quantized outputs are not identical to BF16 outputs, even when accuracy is the same (only 8--22\% of greedy outputs match BF16 exactly), and we did not test whether training on them changes student accuracy.
 Second, quantization makes the 9B much cheaper to run, which brings the real GPU-hour cost ratio between the two generators close to the paper's 3{:}1 FLOP ratio.
 
 % =======================================================
