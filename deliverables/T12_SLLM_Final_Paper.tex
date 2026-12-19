@@ -114,7 +114,7 @@ We made four adjustments: (1)~we focused solely on MATH / MATH-500 since baselin
 \subsection{Rejection-Sampling Fine-Tuning and Compute-Optimal Sampling}
 Rejection-sampling fine-tuning (RFT) trains models by sampling multiple candidate solutions from a language model, filtering out traces whose final answer disagrees with the ground truth, and supervised fine-tuning (SFT) on the accepted traces.
 STaR~\cite{zelikman2022star} popularized this loop by iteratively sampling rationales, retaining correct solutions, and rationalizing wrong answers given the gold label, while Yuan et al.~\cite{yuan2023scaling} showed that scaling rejection sampling to collect diverse synthetic traces outperforms training on human-written solutions alone.
-From our discussions on Test-Time Compute in class, papers such as Snell et al.~\cite{snell2024testtime}, demonstrated that allocating additional inference compute at test time via parallel sampling or search can be more effective than scaling model parameters - comparable to our discussion below for data generation.
+From our discussions on Test-Time Compute in class, papers such as Snell et al.~\cite{snell2024testtime} demonstrated that allocating additional inference compute at test time via parallel sampling or search can be more effective than scaling model parameters---comparable to our discussion below for data generation.
 
 Bansal et al.~\cite{bansal2024smaller} (\textit{Smaller, Weaker, Yet Better}) apply this test-time compute perspective offline to synthetic data generation and knowledge distillation, challenging the standard assumption that strong-but-expensive (SE) teachers are always best.
 Prior comparisons between weak-but-cheap (WC) and SE generators held sample count fixed rather than total compute.
@@ -911,7 +911,7 @@ This matches the batch-size crossover reported in \textit{Speculative Decoding: 
     \legend{No spec., MTP-1}
   \end{axis}
 \end{tikzpicture}
-\caption{MTP-1 speculative decoding on 9B BF16 helps at low batch ($+60\%$ at 4 in-flight) but hurts at higher batch ($-38\%$ to $-42\%$), matching~\cite{lin2026speculative}.}
+\caption{MTP-1 speculative decoding on 9B BF16 helps at low batch ($+60\%$ at 4 in-flight) but hurts at higher batch ($-38\%$ to $-42\%$).}
 \label{fig:mtp_crossover}
 \end{figure}
 
